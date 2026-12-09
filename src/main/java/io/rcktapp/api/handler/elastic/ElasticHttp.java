@@ -2,6 +2,10 @@ package io.rcktapp.api.handler.elastic;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.http.HttpResponse;
 import org.apache.http.client.config.RequestConfig;
@@ -24,7 +28,18 @@ import io.forty11.web.Web;
  */
 final class ElasticHttp
 {
-   private static final Logger log = LoggerFactory.getLogger(ElasticHttp.class);
+   private static final Logger                      log      = LoggerFactory.getLogger(ElasticHttp.class);
+
+   /** Aborts a request that runs past maxRequestDuration in total, e.g. a reply that trickles in slowly. */
+   private static final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1, r -> {
+                                                                 Thread t = new Thread(r, "elastic-http-deadline");
+                                                                 t.setDaemon(true);
+                                                                 return t;
+                                                              });
+   static
+   {
+      deadlines.setRemoveOnCancelPolicy(true); // don't keep a cancelled task per request until its delay ends
+   }
 
    private ElasticHttp()
    {
@@ -65,8 +80,13 @@ final class ElasticHttp
 
    /**
     * @param headers a flat name, value, name, value list, as buildSearchUrlAndHeaders builds it
-    * @return the reply; a network error or timeout returns a failed Result with code 500 instead of throwing,
-    *         as Web.post did, so callers keep their existing error handling
+    * Connect, pool-wait and read are each limited to maxRequestDuration, and the whole request is aborted once
+    * it has run for maxRequestDuration, the same total limit the old Web.post(...).get(timeout) call applied.
+    *
+    * @return the reply. A network error or timeout does not throw (Web.post(...).get(timeout) threw a
+    *         TimeoutException); it returns a failed Result with code 500, so callers' existing failure branch turns
+    *         it into a 500, as the thrown exception did. Its body (getErrorContent()) says what went wrong; a failed
+    *         Result's getContent() is null, so check isSuccess() first.
     */
    static Result post(String url, String json, List<String> headers)
    {
@@ -82,6 +102,12 @@ final class ElasticHttp
       for (int i = 0; i + 1 < headers.size(); i += 2)
          post.setHeader(headers.get(i), headers.get(i + 1));
 
+      AtomicBoolean timedOut = new AtomicBoolean();
+      ScheduledFuture<?> deadline = deadlines.schedule(() -> {
+         timedOut.set(true);
+         post.abort();
+      }, timeoutMs, TimeUnit.MILLISECONDS);
+
       HttpResponse rsp = null;
       try
       {
@@ -91,11 +117,13 @@ final class ElasticHttp
       }
       catch (Exception ex)
       {
-         log.warn("Elasticsearch request failed: " + url, ex);
-         return new Result(500, ex.getMessage());
+         String error = timedOut.get() ? "Elasticsearch request timed out after " + ElasticDb.maxRequestDuration + "s" : ex.toString();
+         log.warn("Elasticsearch request failed: " + url + ": " + error, ex);
+         return new Result(500, error);
       }
       finally
       {
+         deadline.cancel(false);
          if (rsp != null)
             EntityUtils.consumeQuietly(rsp.getEntity()); // returns the connection to the pool
       }

@@ -197,6 +197,11 @@ public class ElasticDbGetHandler implements Handler
             json = mapper.writeValueAsString(dsl.toDslMap());
 
             r = ElasticHttp.post(url, json, headers);
+            if (!r.isSuccess())
+            {
+               res.debug("", "Elastic Error Response", r.getErrorContent());
+               throw new ApiException(SC.matches(r.getCode(), db.allowedFailResponseCodes) ? SC.SC_MAP.get(r.getCode()) : SC.SC_500_INTERNAL_SERVER_ERROR);
+            }
             jsObj = JS.toJSObject(r.getContent());
             hits = jsObj.getObject("hits").getArray("hits");
 
