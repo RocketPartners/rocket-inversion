@@ -12,12 +12,16 @@ import io.rcktapp.api.Request;
 import io.rcktapp.api.Response;
 import io.rcktapp.api.Table;
 import io.rcktapp.api.service.Service;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.services.firehose.FirehoseAsyncClient;
 import software.amazon.awssdk.services.firehose.model.PutRecordBatchRequest;
 import software.amazon.awssdk.services.firehose.model.PutRecordBatchResponse;
@@ -235,6 +239,40 @@ class FirehosePostHandlerTest
 
         verify(firehose, timeout(2_000).times(4)).putRecordBatch(any(PutRecordBatchRequest.class));
         verify(firehose, after(200).times(4)).putRecordBatch(any(PutRecordBatchRequest.class));
+    }
+
+    @Test
+    void logsLostRecordsWhenARetryCannotBeSent() throws Exception
+    {
+        Logger logger = (Logger) LoggerFactory.getLogger(FirehosePostHandler.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try
+        {
+            List<PutRecordBatchRequest> seen = new ArrayList<>();
+            when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenAnswer(inv -> {
+                seen.add(inv.getArgument(0));
+                if (seen.size() > 1)
+                    throw new IllegalStateException("client is closed"); // the retry fails before a future exists
+                return CompletableFuture.completedFuture(response(inv.getArgument(0), 1));
+            });
+
+            post(events(3, 100));
+
+            String lost = null;
+            for (int i = 0; i < 200 && lost == null; i++)
+            {
+                lost = appender.list.stream().map(ILoggingEvent::getFormattedMessage).filter(m -> m.contains("records lost")).findFirst().orElse(null);
+                if (lost == null)
+                    Thread.sleep(10);
+            }
+            assertTrue(lost != null && lost.contains("1 records lost") && lost.contains("client is closed"), "expected a 'records lost' error, got " + lost);
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+        }
     }
 
     @Test

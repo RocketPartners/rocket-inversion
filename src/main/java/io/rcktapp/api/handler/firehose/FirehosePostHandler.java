@@ -262,7 +262,12 @@ public class FirehosePostHandler implements Handler
 
                         long delay = retryBaseDelayMs << attempt;
                         log.warn("Firehose rejected {} of {} records to '{}', retry {} of {} in {} ms. Last error {}", failed.size(), records.size(), streamName, attempt + 1, maxRetries, delay, lastError);
-                        CompletableFuture.runAsync(() -> send(firehose, streamName, failed, attempt + 1), CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS));
+                        CompletableFuture.runAsync(() -> send(firehose, streamName, failed, attempt + 1), CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS))//
+                                .exceptionally(e -> {
+                                    // e.g. the client was closed: putRecordBatch throws before returning a future
+                                    log.error("Firehose putRecordBatch to '{}' failed, {} records lost: {}", streamName, failed.size(), e.toString());
+                                    return null;
+                                });
                     }
                     catch (Exception e)
                     {
