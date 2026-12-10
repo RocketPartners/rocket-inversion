@@ -3,7 +3,10 @@ package io.rcktapp.api.handler.firehose;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.firehose.FirehoseAsyncClient;
 import software.amazon.awssdk.services.firehose.model.PutRecordBatchRequest;
+import software.amazon.awssdk.services.firehose.model.PutRecordBatchResponseEntry;
 import software.amazon.awssdk.services.firehose.model.Record;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import io.forty11.web.js.JSArray;
 import io.forty11.web.js.JSObject;
 import io.rcktapp.api.Action;
@@ -19,8 +22,12 @@ import io.rcktapp.api.SC;
 import io.rcktapp.api.Table;
 import io.rcktapp.api.service.Service;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Posts records to a mapped AWS Kinesis Firehose stream.
@@ -42,6 +49,16 @@ import java.util.List;
  * stringified record does not end in <code>separator</code>,
  * <code>separator</code> will be appended to the record.
  * <p>
+ * If <code>aggregateMaxBytes</code> is greater than 0, the stringified records
+ * are combined into as few Firehose records as possible, each at most
+ * <code>aggregateMaxBytes</code> UTF-8 bytes. Firehose writes records to S3 back to back,
+ * so the delivered bytes are the same as one record per element. A single element
+ * larger than the limit is sent as its own record. It is off (0) by default.
+ * <p>
+ * Sending never blocks the request. When Firehose answers, entries it rejected
+ * (<code>FailedPutCount</code> &gt; 0) are resent up to <code>maxRetries</code> times
+ * with exponential backoff starting at <code>retryBaseDelayMs</code>, then logged.
+ * <p>
  * The underlying Firehose stream is mapped to the collection name through
  * the FirehoseDb.includeStreams property.
  *
@@ -53,6 +70,19 @@ public class FirehosePostHandler implements Handler
     protected int     fieldCharMax = 10000;
     protected String  separator    = "\n";
     protected boolean prettyPrint  = false;
+
+    /** Max UTF-8 bytes per combined record; 0 or less sends one record per element. Firehose allows 1,000 KiB. */
+    protected int     aggregateMaxBytes = 0;
+    protected int     maxRetries        = 3;
+    protected long    retryBaseDelayMs  = 200;
+
+    /** Firehose PutRecordBatch limit for the whole request. */
+    static final int  BATCH_MAX_BYTES   = 4 * 1024 * 1024;
+
+    /** Firehose limit per record (1,000 KiB). A larger record fails the whole PutRecordBatch call. */
+    static final int  FIREHOSE_RECORD_MAX_BYTES = 1_024_000;
+
+    private static final Logger log = LoggerFactory.getLogger(FirehosePostHandler.class);
 
     @Override
     public void service(Service service, Api api, Endpoint endpoint, Action action, Chain chain, Request req, Response res) throws Exception
@@ -77,10 +107,9 @@ public class FirehosePostHandler implements Handler
 
         JSArray array = (JSArray) body;
 
-        List<Record> batch = new ArrayList();
-
         try
         {
+            List<byte[]> lines = new ArrayList<>();
             for (int i = 0; i < array.length(); i++)
             {
                 Object data = array.get(i);
@@ -110,17 +139,11 @@ public class FirehosePostHandler implements Handler
                 if (separator != null && !string.endsWith(separator))
                     string += separator;
 
-                batch.add(Record.builder().data(SdkBytes.fromByteArray(string.getBytes())).build());
-
-                if ((i + 1) % batchMax == 0)
-                {
-                    firehose.putRecordBatch(PutRecordBatchRequest.builder().deliveryStreamName(streamName).records(batch).build());
-                    batch = new ArrayList<>();
-                }
+                lines.add(string.getBytes(StandardCharsets.UTF_8));
             }
 
-            if (!batch.isEmpty())
-                firehose.putRecordBatch(PutRecordBatchRequest.builder().deliveryStreamName(streamName).records(batch).build());
+            List<Record> records = aggregateMaxBytes > 0 ? aggregate(lines) : toRecords(lines);
+            sendInBatches(firehose, streamName, records);
         }
         catch (Exception e)
         {
@@ -129,6 +152,128 @@ public class FirehosePostHandler implements Handler
         }
 
         res.setStatus(SC.SC_201_CREATED);
+    }
+
+    List<Record> toRecords(List<byte[]> lines)
+    {
+        List<Record> records = new ArrayList<>(lines.size());
+        for (byte[] line : lines)
+            records.add(toRecord(line));
+        return records;
+    }
+
+    /**
+     * Packs whole lines into records of at most aggregateMaxBytes. A line is never split;
+     * a line over the limit becomes its own record.
+     */
+    List<Record> aggregate(List<byte[]> lines)
+    {
+        int limit = aggregateMaxBytes;
+        if (limit > FIREHOSE_RECORD_MAX_BYTES)
+        {
+            log.warn("aggregateMaxBytes {} is over Firehose's record limit, using {}", aggregateMaxBytes, FIREHOSE_RECORD_MAX_BYTES);
+            limit = FIREHOSE_RECORD_MAX_BYTES;
+        }
+
+        List<Record> records = new ArrayList<>();
+        ByteArrayOutputStream current = new ByteArrayOutputStream(); // grows as needed, not pre-sized to the limit
+        for (byte[] line : lines)
+        {
+            if (current.size() > 0 && (long) current.size() + line.length > limit)
+            {
+                records.add(toRecord(current.toByteArray()));
+                current.reset();
+            }
+            current.write(line, 0, line.length);
+        }
+        if (current.size() > 0)
+            records.add(toRecord(current.toByteArray()));
+        return records;
+    }
+
+    void sendInBatches(FirehoseAsyncClient firehose, String streamName, List<Record> records)
+    {
+        List<Record> batch = new ArrayList<>();
+        long batchBytes = 0;
+        for (Record record : records)
+        {
+            int size = record.data().asByteArrayUnsafe().length;
+            if (size > FIREHOSE_RECORD_MAX_BYTES)
+            {
+                // Firehose rejects the whole call for this record, so send it alone and keep the other records safe
+                send(firehose, streamName, List.of(record), 0);
+                continue;
+            }
+            if (!batch.isEmpty() && (batch.size() >= batchMax || batchBytes + size > BATCH_MAX_BYTES))
+            {
+                send(firehose, streamName, batch, 0);
+                batch = new ArrayList<>();
+                batchBytes = 0;
+            }
+            batch.add(record);
+            batchBytes += size;
+        }
+        if (!batch.isEmpty())
+            send(firehose, streamName, batch, 0);
+    }
+
+    /**
+     * Sends without waiting. When Firehose answers, resends only the entries it rejected,
+     * after retryBaseDelayMs * 2^attempt, up to maxRetries times. Whole-call failures are
+     * already retried by the AWS SDK, so they are only logged here.
+     */
+    void send(FirehoseAsyncClient firehose, String streamName, List<Record> records, int attempt)
+    {
+        firehose.putRecordBatch(PutRecordBatchRequest.builder().deliveryStreamName(streamName).records(records).build())//
+                .whenComplete((response, error) -> {
+                    try
+                    {
+                        if (error != null)
+                        {
+                            log.error("Firehose putRecordBatch to '{}' failed, {} records lost: {}", streamName, records.size(), error.toString());
+                            return;
+                        }
+
+                        Integer failedPutCount = response.failedPutCount();
+                        if (failedPutCount == null || failedPutCount == 0)
+                            return;
+
+                        List<Record> failed = new ArrayList<>();
+                        String lastError = null;
+                        List<PutRecordBatchResponseEntry> entries = response.requestResponses();
+                        for (int i = 0; i < entries.size() && i < records.size(); i++)
+                        {
+                            PutRecordBatchResponseEntry entry = entries.get(i);
+                            if (entry.errorCode() != null)
+                            {
+                                failed.add(records.get(i));
+                                lastError = entry.errorCode() + ": " + entry.errorMessage();
+                            }
+                        }
+
+                        if (failed.isEmpty())
+                            return;
+
+                        if (attempt >= maxRetries)
+                        {
+                            log.error("Firehose rejected {} of {} records to '{}' after {} retries, records lost. Last error {}", failed.size(), records.size(), streamName, attempt, lastError);
+                            return;
+                        }
+
+                        long delay = retryBaseDelayMs << attempt;
+                        log.warn("Firehose rejected {} of {} records to '{}', retry {} of {} in {} ms. Last error {}", failed.size(), records.size(), streamName, attempt + 1, maxRetries, delay, lastError);
+                        CompletableFuture.runAsync(() -> send(firehose, streamName, failed, attempt + 1), CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS));
+                    }
+                    catch (Exception e)
+                    {
+                        log.error("Error handling Firehose response for '{}'", streamName, e);
+                    }
+                });
+    }
+
+    private static Record toRecord(byte[] bytes)
+    {
+        return Record.builder().data(SdkBytes.fromByteArray(bytes)).build();
     }
 
     // TODO Remove this with upgrade to Snooze 4. Method provided by Tim Collins as a temporary workaround. - Lukas Bradley 6 June 2019

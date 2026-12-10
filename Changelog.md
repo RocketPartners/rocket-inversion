@@ -1,4 +1,5 @@
 ## Unreleased
+- LIFT-3651: Combine Firehose records up to an opt-in `aggregateMaxBytes` and retry rejected records without blocking the request
 
 ## [0.3.6.19 - 05/04/26]
 - LIFT-2099: Rework wildcard relevance scoring using the Elasticsearch `rescore` API
