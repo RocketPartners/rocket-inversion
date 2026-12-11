@@ -22,13 +22,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import io.forty11.web.Web;
 import io.forty11.web.js.JS;
 import io.forty11.web.js.JSArray;
 import io.forty11.web.js.JSObject;
@@ -162,7 +160,7 @@ public class ElasticDbGetHandler implements Handler
 
       res.debug(url, json, headers);
 
-      Web.Response r = Web.post(url, json, headers, 0).get(ElasticDb.maxRequestDuration, TimeUnit.SECONDS);
+      ElasticHttp.Result r = ElasticHttp.post(url, json, headers);
 
       if (r.isSuccess())
       {
@@ -198,7 +196,12 @@ public class ElasticDbGetHandler implements Handler
             dsl.setSearchAfter(new ArrayList<String>(Arrays.asList(startStr.split("\\\\,"))));
             json = mapper.writeValueAsString(dsl.toDslMap());
 
-            r = Web.post(url, json, headers, 0).get(ElasticDb.maxRequestDuration, TimeUnit.SECONDS);
+            r = ElasticHttp.post(url, json, headers);
+            if (!r.isSuccess())
+            {
+               res.debug("", "Elastic Error Response", r.getErrorContent());
+               throw new ApiException(SC.matches(r.getCode(), db.allowedFailResponseCodes) ? SC.SC_MAP.get(r.getCode()) : SC.SC_500_INTERNAL_SERVER_ERROR);
+            }
             jsObj = JS.toJSObject(r.getContent());
             hits = jsObj.getObject("hits").getArray("hits");
 
@@ -285,7 +288,7 @@ public class ElasticDbGetHandler implements Handler
 
       res.debug(url + "?pretty", payload.toString(), headers);
 
-      Web.Response r = Web.post(url + "?pretty", payload.toString(), headers, 0).get(ElasticDb.maxRequestDuration, TimeUnit.SECONDS);
+      ElasticHttp.Result r = ElasticHttp.post(url + "?pretty", payload.toString(), headers);
 
       if (r.isSuccess())
       {
@@ -450,7 +453,7 @@ public class ElasticDbGetHandler implements Handler
                   {
                      dsl.getOrder().reverseOrdering();
                      String json = mapper.writeValueAsString(dsl.toDslMap());
-                     Web.Response r = Web.post(elasticUrl, json, headers, 0).get(ElasticDb.maxRequestDuration, TimeUnit.SECONDS);
+                     ElasticHttp.Result r = ElasticHttp.post(elasticUrl, json, headers);
 
                      if (r.isSuccess())
                      {
