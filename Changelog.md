@@ -1,5 +1,6 @@
 ## Unreleased
 - LIFT-3887: Stop leaking heap on every Elasticsearch query: `ElasticDbGetHandler` reads replies into memory instead of through `Web.post`, which wrote each reply to a temp file and registered it with `File.deleteOnExit()`
+  - `elasticdb.maxRequestDuration=0` means no time limit, as it did with `Web.post`
 
 ## [0.3.6.19 - 05/04/26]
 - LIFT-2099: Rework wildcard relevance scoring using the Elasticsearch `rescore` API

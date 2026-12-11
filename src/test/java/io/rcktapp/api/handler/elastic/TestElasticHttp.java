@@ -121,6 +121,19 @@ public class TestElasticHttp
    }
 
    @Test
+   void zeroMaxRequestDuration_meansNoLimit()
+   {
+      // the old Web.post(...).get(0, SECONDS) waited with no limit; 0 must not abort every request
+      ElasticDb.maxRequestDuration = 0;
+      server.stubFor(post(urlEqualTo("/images/_search")).willReturn(aResponse().withStatus(200).withBody("{}").withFixedDelay(1500)));
+
+      ElasticHttp.Result r = ElasticHttp.post(url(), QUERY, HEADERS);
+
+      assertTrue(r.isSuccess(), r.getErrorContent());
+      assertEquals("{}", r.getContent());
+   }
+
+   @Test
    void connectionRefused_returns500_withErrorText()
    {
       String deadUrl = "http://localhost:1/images/_search";

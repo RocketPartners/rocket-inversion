@@ -82,6 +82,7 @@ final class ElasticHttp
     * @param headers a flat name, value, name, value list, as buildSearchUrlAndHeaders builds it
     * Connect, pool-wait and read are each limited to maxRequestDuration, and the whole request is aborted once
     * it has run for maxRequestDuration, the same total limit the old Web.post(...).get(timeout) call applied.
+    * A maxRequestDuration of 0 or less means no limit, as get(0, SECONDS) waited with no limit.
     *
     * @return the reply. A network error or timeout does not throw (Web.post(...).get(timeout) threw a
     *         TimeoutException); it returns a failed Result with code 500, so callers' existing failure branch turns
@@ -90,7 +91,7 @@ final class ElasticHttp
     */
    static Result post(String url, String json, List<String> headers)
    {
-      int timeoutMs = ElasticDb.maxRequestDuration * 1000; // maxRequestDuration is in seconds
+      int timeoutMs = Math.max(0, ElasticDb.maxRequestDuration) * 1000; // seconds; 0 = no limit, for HttpClient too
 
       HttpPost post = new HttpPost(url);
       post.setConfig(RequestConfig.custom()//
@@ -103,7 +104,7 @@ final class ElasticHttp
          post.setHeader(headers.get(i), headers.get(i + 1));
 
       AtomicBoolean timedOut = new AtomicBoolean();
-      ScheduledFuture<?> deadline = deadlines.schedule(() -> {
+      ScheduledFuture<?> deadline = timeoutMs <= 0 ? null : deadlines.schedule(() -> {
          timedOut.set(true);
          post.abort();
       }, timeoutMs, TimeUnit.MILLISECONDS);
@@ -123,7 +124,8 @@ final class ElasticHttp
       }
       finally
       {
-         deadline.cancel(false);
+         if (deadline != null)
+            deadline.cancel(false);
          if (rsp != null)
             EntityUtils.consumeQuietly(rsp.getEntity()); // returns the connection to the pool
       }
