@@ -26,7 +26,8 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -52,12 +53,18 @@ import java.util.concurrent.TimeUnit;
  * If <code>aggregateMaxBytes</code> is greater than 0, the stringified records
  * are combined into as few Firehose records as possible, each at most
  * <code>aggregateMaxBytes</code> UTF-8 bytes. Firehose writes records to S3 back to back,
- * so the delivered bytes are the same as one record per element. A single element
- * larger than the limit is sent as its own record. It is off (0) by default.
+ * so for streams that deliver to S3 or Redshift without record transformation, the
+ * delivered bytes are the same as one record per element. Don't enable it for streams
+ * with a Lambda transform, dynamic partitioning, format conversion or an HTTP, Splunk
+ * or Snowflake destination: those treat each record as one event. A single element
+ * larger than the limit is sent as its own record. It is off (0) by default, and it
+ * needs a non-empty <code>separator</code>; without one, records are not combined.
  * <p>
  * Sending never blocks the request. When Firehose answers, entries it rejected
  * (<code>FailedPutCount</code> &gt; 0) are resent up to <code>maxRetries</code> times
  * with exponential backoff starting at <code>retryBaseDelayMs</code>, then logged.
+ * Retries run on one shared daemon thread; retries still pending when the JVM stops
+ * (at most a few seconds' worth) are not sent.
  * <p>
  * The underlying Firehose stream is mapped to the collection name through
  * the FirehoseDb.includeStreams property.
@@ -83,6 +90,16 @@ public class FirehosePostHandler implements Handler
     static final int  FIREHOSE_RECORD_MAX_BYTES = 1_024_000;
 
     private static final Logger log = LoggerFactory.getLogger(FirehosePostHandler.class);
+
+    /** One daemon thread schedules every retry; send() never blocks, so one thread is enough. */
+    private static final ScheduledExecutorService RETRY_SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "firehose-retry");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private volatile boolean warnedNoSeparator = false;
+    private volatile boolean warnedLimitCapped = false;
 
     @Override
     public void service(Service service, Api api, Endpoint endpoint, Action action, Chain chain, Request req, Response res) throws Exception
@@ -142,7 +159,18 @@ public class FirehosePostHandler implements Handler
                 lines.add(string.getBytes(StandardCharsets.UTF_8));
             }
 
-            List<Record> records = aggregateMaxBytes > 0 ? aggregate(lines) : toRecords(lines);
+            boolean combine = aggregateMaxBytes > 0;
+            if (combine && (separator == null || separator.isEmpty()))
+            {
+                // without a separator, combined events would run together ({...}{...}) and break the consumer
+                if (!warnedNoSeparator)
+                {
+                    log.warn("aggregateMaxBytes is set but separator is empty, so records are not combined");
+                    warnedNoSeparator = true;
+                }
+                combine = false;
+            }
+            List<Record> records = combine ? aggregate(lines) : toRecords(lines);
             sendInBatches(firehose, streamName, records);
         }
         catch (Exception e)
@@ -171,7 +199,11 @@ public class FirehosePostHandler implements Handler
         int limit = aggregateMaxBytes;
         if (limit > FIREHOSE_RECORD_MAX_BYTES)
         {
-            log.warn("aggregateMaxBytes {} is over Firehose's record limit, using {}", aggregateMaxBytes, FIREHOSE_RECORD_MAX_BYTES);
+            if (!warnedLimitCapped)
+            {
+                log.warn("aggregateMaxBytes {} is over Firehose's record limit, using {}", aggregateMaxBytes, FIREHOSE_RECORD_MAX_BYTES);
+                warnedLimitCapped = true;
+            }
             limit = FIREHOSE_RECORD_MAX_BYTES;
         }
 
@@ -200,7 +232,14 @@ public class FirehosePostHandler implements Handler
             int size = record.data().asByteArrayUnsafe().length;
             if (size > FIREHOSE_RECORD_MAX_BYTES)
             {
-                // Firehose rejects the whole call for this record, so send it alone and keep the other records safe
+                // Firehose rejects the whole call for this record, so send it alone and keep the other records safe.
+                // Send what's already waiting first, to keep request order.
+                if (!batch.isEmpty())
+                {
+                    send(firehose, streamName, batch, 0);
+                    batch = new ArrayList<>();
+                    batchBytes = 0;
+                }
                 send(firehose, streamName, List.of(record), 0);
                 continue;
             }
@@ -262,12 +301,17 @@ public class FirehosePostHandler implements Handler
 
                         long delay = retryBaseDelayMs << attempt;
                         log.warn("Firehose rejected {} of {} records to '{}', retry {} of {} in {} ms. Last error {}", failed.size(), records.size(), streamName, attempt + 1, maxRetries, delay, lastError);
-                        CompletableFuture.runAsync(() -> send(firehose, streamName, failed, attempt + 1), CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS))//
-                                .exceptionally(e -> {
-                                    // e.g. the client was closed: putRecordBatch throws before returning a future
-                                    log.error("Firehose putRecordBatch to '{}' failed, {} records lost: {}", streamName, failed.size(), e.toString());
-                                    return null;
-                                });
+                        RETRY_SCHEDULER.schedule(() -> {
+                            try
+                            {
+                                send(firehose, streamName, failed, attempt + 1);
+                            }
+                            catch (Exception e)
+                            {
+                                // e.g. the client was closed: putRecordBatch throws before returning a future
+                                log.error("Firehose putRecordBatch to '{}' failed, {} records lost: {}", streamName, failed.size(), e.toString());
+                            }
+                        }, delay, TimeUnit.MILLISECONDS);
                     }
                     catch (Exception e)
                     {

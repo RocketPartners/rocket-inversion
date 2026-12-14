@@ -14,7 +14,7 @@ import io.rcktapp.api.Table;
 import io.rcktapp.api.service.Service;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
+import ch.qos.logback.core.AppenderBase;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -33,6 +33,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -176,6 +179,37 @@ class FirehosePostHandlerTest
     }
 
     @Test
+    void warnsOnceWhenTheLimitIsCapped()
+    {
+        Logger logger = (Logger) LoggerFactory.getLogger(FirehosePostHandler.class);
+        List<String> warnings = new java.util.concurrent.CopyOnWriteArrayList<>();
+        AppenderBase<ILoggingEvent> appender = new AppenderBase<>()
+        {
+            @Override
+            protected void append(ILoggingEvent event)
+            {
+                if (event.getFormattedMessage().contains("over Firehose's record limit"))
+                    warnings.add(event.getFormattedMessage());
+            }
+        };
+        appender.start();
+        logger.addAppender(appender);
+        try
+        {
+            handler.aggregateMaxBytes = 2_000_000;
+
+            post(events(10, 100));
+            post(events(10, 100));
+
+            assertEquals(1, warnings.size());
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+        }
+    }
+
+    @Test
     void sendsARecordOverFirehosesLimitInACallOfItsOwn()
     {
         handler.aggregateMaxBytes = LIMIT;
@@ -185,13 +219,53 @@ class FirehosePostHandlerTest
 
         post(events);
 
-        List<PutRecordBatchRequest> sent = captureCalls(2);
-        PutRecordBatchRequest alone = sent.stream().filter(r -> r.records().size() == 1 && r.records().get(0).data().asByteArray().length > FirehosePostHandler.FIREHOSE_RECORD_MAX_BYTES).findFirst().orElseThrow();
-        PutRecordBatchRequest rest = sent.stream().filter(r -> r != alone).findFirst().orElseThrow();
-        long lines = rest.records().stream().mapToLong(r -> text(r).chars().filter(c -> c == '\n').count()).sum();
+        List<PutRecordBatchRequest> sent = captureCalls(3); // events before it, the oversized record alone, events after it
+        PutRecordBatchRequest alone = sent.get(1);
+        assertEquals(1, alone.records().size());
+        assertTrue(alone.records().get(0).data().asByteArray().length > FirehosePostHandler.FIREHOSE_RECORD_MAX_BYTES);
+        long lines = 0;
+        for (PutRecordBatchRequest rest : List.of(sent.get(0), sent.get(2)))
+        {
+            for (Record r : rest.records())
+            {
+                assertTrue(r.data().asByteArray().length <= LIMIT);
+                lines += text(r).chars().filter(c -> c == '\n').count();
+            }
+        }
         assertEquals(3_000, lines);
-        for (Record r : rest.records())
-            assertTrue(r.data().asByteArray().length <= LIMIT);
+    }
+
+    @Test
+    void keepsRequestOrderAroundARecordOverFirehosesLimit()
+    {
+        handler.aggregateMaxBytes = LIMIT;
+        handler.fieldCharMax = 2_000_000;
+        List<Object> events = new ArrayList<>();
+        events.add(new JSObject("id", "a"));
+        events.add(new JSObject("id", "b"));
+        events.add(new JSObject("id", "huge", "pad", repeat('h', 1_200_000)));
+        events.add(new JSObject("id", "c"));
+
+        post(events);
+
+        List<PutRecordBatchRequest> sent = captureCalls(3);
+        assertTrue(text(sent.get(0).records().get(0)).contains("\"a\"") && text(sent.get(0).records().get(0)).contains("\"b\""), "a and b first");
+        assertTrue(text(sent.get(1).records().get(0)).contains("\"huge\""), "then the oversized record");
+        assertTrue(text(sent.get(2).records().get(0)).contains("\"c\""), "then c");
+    }
+
+    @Test
+    void doesNotCombineRecordsWithoutASeparator()
+    {
+        handler.aggregateMaxBytes = LIMIT;
+        handler.separator = null;
+
+        post(events(3, 100));
+
+        List<Record> records = captureCalls(1).get(0).records();
+        assertEquals(3, records.size());
+        for (Record r : records)
+            assertEquals(1, text(r).split("\\{\"", -1).length - 1, "one event per record");
     }
 
     @Test
@@ -245,7 +319,20 @@ class FirehosePostHandlerTest
     void logsLostRecordsWhenARetryCannotBeSent() throws Exception
     {
         Logger logger = (Logger) LoggerFactory.getLogger(FirehosePostHandler.class);
-        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        CountDownLatch lost = new CountDownLatch(1);
+        AtomicReference<String> lostMessage = new AtomicReference<>();
+        AppenderBase<ILoggingEvent> appender = new AppenderBase<>()
+        {
+            @Override
+            protected void append(ILoggingEvent event)
+            {
+                if (event.getFormattedMessage().contains("records lost"))
+                {
+                    lostMessage.set(event.getFormattedMessage());
+                    lost.countDown();
+                }
+            }
+        };
         appender.start();
         logger.addAppender(appender);
         try
@@ -260,14 +347,8 @@ class FirehosePostHandlerTest
 
             post(events(3, 100));
 
-            String lost = null;
-            for (int i = 0; i < 200 && lost == null; i++)
-            {
-                lost = appender.list.stream().map(ILoggingEvent::getFormattedMessage).filter(m -> m.contains("records lost")).findFirst().orElse(null);
-                if (lost == null)
-                    Thread.sleep(10);
-            }
-            assertTrue(lost != null && lost.contains("1 records lost") && lost.contains("client is closed"), "expected a 'records lost' error, got " + lost);
+            assertTrue(lost.await(2, TimeUnit.SECONDS), "expected a 'records lost' error");
+            assertTrue(lostMessage.get().contains("1 records lost") && lostMessage.get().contains("client is closed"), lostMessage.get());
         }
         finally
         {
