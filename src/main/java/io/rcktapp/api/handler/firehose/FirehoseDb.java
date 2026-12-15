@@ -91,7 +91,9 @@ public class FirehoseDb extends Db
    private volatile boolean                     shuttingDown   = false;
    private volatile boolean                     sqsClosed      = false;
    private final Set<PendingRetry>              pendingRetries = ConcurrentHashMap.newKeySet();
-   private final Set<CompletableFuture<?>>      inFlight       = ConcurrentHashMap.newKeySet();
+   // raw element type on purpose: Configurator.ApiIncluder casts each Db collection field's element type to Class
+   @SuppressWarnings("rawtypes")
+   private final Set<CompletableFuture>         inFlight       = ConcurrentHashMap.newKeySet();
 
    private static final class PendingRetry
    {
