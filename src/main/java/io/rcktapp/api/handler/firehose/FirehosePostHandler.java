@@ -26,9 +26,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Posts records to a mapped AWS Kinesis Firehose stream.
@@ -61,10 +59,12 @@ import java.util.concurrent.TimeUnit;
  * needs a non-empty <code>separator</code>; without one, records are not combined.
  * <p>
  * Sending never blocks the request. When Firehose answers, entries it rejected
- * (<code>FailedPutCount</code> &gt; 0) are resent up to <code>maxRetries</code> times
- * with exponential backoff starting at <code>retryBaseDelayMs</code>, then logged.
- * Retries run on one shared daemon thread; retries still pending when the JVM stops
- * (at most a few seconds' worth) are not sent.
+ * (<code>FailedPutCount</code> &gt; 0) are resent up to <code>maxRetries</code> times,
+ * after a random delay of up to <code>retryBaseDelayMs</code> &times; 2<sup>attempt</sup>
+ * (capped at <code>maxRetryDelayMs</code>). Records that still fail, or whose call fails,
+ * go to the FirehoseDb's dead-letter queue (see <code>FirehoseDb.deadLetterQueueUrl</code>),
+ * or are logged as lost when there is none. Retries run on the FirehoseDb's retry thread,
+ * which <code>FirehoseDb.shutdown()</code> stops.
  * <p>
  * The underlying Firehose stream is mapped to the collection name through
  * the FirehoseDb.includeStreams property.
@@ -82,6 +82,7 @@ public class FirehosePostHandler implements Handler
     protected int     aggregateMaxBytes = 0;
     protected int     maxRetries        = 3;
     protected long    retryBaseDelayMs  = 200;
+    protected long    maxRetryDelayMs   = 5000;
 
     /** Firehose PutRecordBatch limit for the whole request. */
     static final int  BATCH_MAX_BYTES   = 4 * 1024 * 1024;
@@ -90,13 +91,6 @@ public class FirehosePostHandler implements Handler
     static final int  FIREHOSE_RECORD_MAX_BYTES = 1_024_000;
 
     private static final Logger log = LoggerFactory.getLogger(FirehosePostHandler.class);
-
-    /** One daemon thread schedules every retry; send() never blocks, so one thread is enough. */
-    private static final ScheduledExecutorService RETRY_SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "firehose-retry");
-        t.setDaemon(true);
-        return t;
-    });
 
     private volatile boolean warnedNoSeparator = false;
     private volatile boolean warnedLimitCapped = false;
@@ -112,7 +106,8 @@ public class FirehosePostHandler implements Handler
         Table table = col.getEntity().getTable();
         String streamName = table.getName();
 
-        FirehoseAsyncClient firehose = ((FirehoseDb) table.getDb()).getFirehoseClient();
+        FirehoseDb db = (FirehoseDb) table.getDb();
+        FirehoseAsyncClient firehose = db.getFirehoseClient();
 
         JSObject body = req.getJson();
 
@@ -171,7 +166,7 @@ public class FirehosePostHandler implements Handler
                 combine = false;
             }
             List<Record> records = combine ? aggregate(lines) : toRecords(lines);
-            sendInBatches(firehose, streamName, records);
+            sendInBatches(db, firehose, streamName, records);
         }
         catch (Exception e)
         {
@@ -223,7 +218,7 @@ public class FirehosePostHandler implements Handler
         return records;
     }
 
-    void sendInBatches(FirehoseAsyncClient firehose, String streamName, List<Record> records)
+    void sendInBatches(FirehoseDb db, FirehoseAsyncClient firehose, String streamName, List<Record> records)
     {
         List<Record> batch = new ArrayList<>();
         long batchBytes = 0;
@@ -236,16 +231,16 @@ public class FirehosePostHandler implements Handler
                 // Send what's already waiting first, to keep request order.
                 if (!batch.isEmpty())
                 {
-                    send(firehose, streamName, batch, 0);
+                    send(db, firehose, streamName, batch, 0);
                     batch = new ArrayList<>();
                     batchBytes = 0;
                 }
-                send(firehose, streamName, List.of(record), 0);
+                send(db, firehose, streamName, List.of(record), 0);
                 continue;
             }
             if (!batch.isEmpty() && (batch.size() >= batchMax || batchBytes + size > BATCH_MAX_BYTES))
             {
-                send(firehose, streamName, batch, 0);
+                send(db, firehose, streamName, batch, 0);
                 batch = new ArrayList<>();
                 batchBytes = 0;
             }
@@ -253,23 +248,26 @@ public class FirehosePostHandler implements Handler
             batchBytes += size;
         }
         if (!batch.isEmpty())
-            send(firehose, streamName, batch, 0);
+            send(db, firehose, streamName, batch, 0);
     }
 
     /**
      * Sends without waiting. When Firehose answers, resends only the entries it rejected,
-     * after retryBaseDelayMs * 2^attempt, up to maxRetries times. Whole-call failures are
-     * already retried by the AWS SDK, so they are only logged here.
+     * after retryDelayMs(attempt), up to maxRetries times. Records that still fail, and calls
+     * that fail outright (the AWS SDK has already retried those), go to the dead-letter queue.
      */
-    void send(FirehoseAsyncClient firehose, String streamName, List<Record> records, int attempt)
+    void send(FirehoseDb db, FirehoseAsyncClient firehose, String streamName, List<Record> records, int attempt)
     {
-        firehose.putRecordBatch(PutRecordBatchRequest.builder().deliveryStreamName(streamName).records(records).build())//
+        // tracked so FirehoseDb.shutdown() waits for the call and its dead-letter handling
+        db.track(firehose.putRecordBatch(PutRecordBatchRequest.builder().deliveryStreamName(streamName).records(records).build())//
                 .whenComplete((response, error) -> {
+                    List<Record> unhandled = records; // dead-lettered if anything below fails unexpectedly
                     try
                     {
                         if (error != null)
                         {
-                            log.error("Firehose putRecordBatch to '{}' failed, {} records lost: {}", streamName, records.size(), error.toString());
+                            unhandled = null;
+                            db.deadLetter(streamName, records, "put-failed", error.toString());
                             return;
                         }
 
@@ -292,32 +290,50 @@ public class FirehosePostHandler implements Handler
 
                         if (failed.isEmpty())
                             return;
+                        unhandled = failed;
 
                         if (attempt >= maxRetries)
                         {
-                            log.error("Firehose rejected {} of {} records to '{}' after {} retries, records lost. Last error {}", failed.size(), records.size(), streamName, attempt, lastError);
+                            unhandled = null;
+                            db.deadLetter(streamName, failed, "retries-exhausted", "rejected after " + attempt + " retries. Last error " + lastError);
                             return;
                         }
 
-                        long delay = retryBaseDelayMs << attempt;
+                        long delay = retryDelayMs(attempt);
                         log.warn("Firehose rejected {} of {} records to '{}', retry {} of {} in {} ms. Last error {}", failed.size(), records.size(), streamName, attempt + 1, maxRetries, delay, lastError);
-                        RETRY_SCHEDULER.schedule(() -> {
+                        boolean scheduled = db.scheduleRetry(streamName, failed, () -> {
                             try
                             {
-                                send(firehose, streamName, failed, attempt + 1);
+                                send(db, firehose, streamName, failed, attempt + 1);
                             }
                             catch (Exception e)
                             {
                                 // e.g. the client was closed: putRecordBatch throws before returning a future
-                                log.error("Firehose putRecordBatch to '{}' failed, {} records lost: {}", streamName, failed.size(), e.toString());
+                                db.deadLetter(streamName, failed, "retry-failed", e.toString());
                             }
-                        }, delay, TimeUnit.MILLISECONDS);
+                        }, delay);
+                        if (!scheduled)
+                            db.deadLetter(streamName, failed, "shutdown", "retry not scheduled during shutdown");
+                        unhandled = null;
                     }
                     catch (Exception e)
                     {
                         log.error("Error handling Firehose response for '{}'", streamName, e);
+                        if (unhandled != null)
+                            db.deadLetter(streamName, unhandled, "handler-error", e.toString());
                     }
-                });
+                }));
+    }
+
+    /** Full jitter: a random delay between 0 and min(maxRetryDelayMs, retryBaseDelayMs * 2^attempt). */
+    long retryDelayMs(int attempt)
+    {
+        // clamp bad settings instead of throwing: negative values become 0, and shifts can't overflow
+        long cap = Math.min(Math.max(maxRetryDelayMs, 0), Long.MAX_VALUE - 1);
+        long base = Math.max(retryBaseDelayMs, 0);
+        int shift = Math.min(Math.max(attempt, 0), 20);
+        long ceiling = base > (cap >> shift) ? cap : Math.min(cap, base << shift);
+        return ThreadLocalRandom.current().nextLong(ceiling + 1);
     }
 
     private static Record toRecord(byte[] bytes)

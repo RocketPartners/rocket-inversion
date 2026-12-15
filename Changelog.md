@@ -1,5 +1,6 @@
 ## Unreleased
 - LIFT-3651: Combine Firehose records up to an opt-in `aggregateMaxBytes` and retry rejected records without blocking the request
+- LIFT-3651: Send Firehose records that still fail to an optional SQS dead-letter queue, add jitter to retries, and shut each Api's Dbs down when the Service is destroyed
 
 ## [0.3.6.19 - 05/04/26]
 - LIFT-2099: Rework wildcard relevance scoring using the Elasticsearch `rescore` API

@@ -15,6 +15,7 @@ import io.rcktapp.api.service.Service;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -27,6 +28,10 @@ import software.amazon.awssdk.services.firehose.model.PutRecordBatchRequest;
 import software.amazon.awssdk.services.firehose.model.PutRecordBatchResponse;
 import software.amazon.awssdk.services.firehose.model.PutRecordBatchResponseEntry;
 import software.amazon.awssdk.services.firehose.model.Record;
+import software.amazon.awssdk.services.sqs.SqsAsyncClient;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -63,8 +68,10 @@ class FirehosePostHandlerTest
     @Mock private Collection          collection;
     @Mock private Entity              entity;
     @Mock private Table               table;
-    @Mock private FirehoseDb          db;
     @Mock private FirehoseAsyncClient firehose;
+    @Mock private SqsAsyncClient      sqs;
+
+    private FirehoseDb db;
 
     private FirehosePostHandler handler;
 
@@ -74,6 +81,9 @@ class FirehosePostHandlerTest
         handler = new FirehosePostHandler();
         handler.retryBaseDelayMs = 1;
 
+        db = new FirehoseDb(); // real retry thread and dead-letter logic, fake AWS clients
+        db.firehoseClient = firehose;
+
         lenient().when(req.isMethod("PUT", "POST")).thenReturn(true);
         lenient().when(req.getCollectionKey()).thenReturn("impressions");
         lenient().when(api.getCollection("impressions", FirehoseDb.class)).thenReturn(collection);
@@ -81,8 +91,13 @@ class FirehosePostHandlerTest
         lenient().when(entity.getTable()).thenReturn(table);
         lenient().when(table.getName()).thenReturn("circleklift-impression");
         lenient().when(table.getDb()).thenReturn(db);
-        lenient().when(db.getFirehoseClient()).thenReturn(firehose);
         answerWith(request -> response(request, -1));
+    }
+
+    @AfterEach
+    void tearDown()
+    {
+        db.shutdown();
     }
 
     @Test
@@ -318,7 +333,7 @@ class FirehosePostHandlerTest
     @Test
     void logsLostRecordsWhenARetryCannotBeSent() throws Exception
     {
-        Logger logger = (Logger) LoggerFactory.getLogger(FirehosePostHandler.class);
+        Logger logger = (Logger) LoggerFactory.getLogger(FirehoseDb.class);
         CountDownLatch lost = new CountDownLatch(1);
         AtomicReference<String> lostMessage = new AtomicReference<>();
         AppenderBase<ILoggingEvent> appender = new AppenderBase<>()
@@ -357,6 +372,87 @@ class FirehosePostHandlerTest
     }
 
     @Test
+    void retryDelayIsRandomAndCapped()
+    {
+        handler.retryBaseDelayMs = 200;
+        handler.maxRetryDelayMs = 5_000;
+        for (int attempt = 0; attempt <= 100; attempt++)
+        {
+            long ceiling = Math.min(5_000, 200L << Math.min(attempt, 20));
+            for (int i = 0; i < 200; i++)
+            {
+                long delay = handler.retryDelayMs(attempt);
+                assertTrue(delay >= 0 && delay <= ceiling, "attempt " + attempt + ": " + delay + " not in [0, " + ceiling + "]");
+            }
+        }
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        for (int i = 0; i < 50; i++)
+            seen.add(handler.retryDelayMs(2));
+        assertTrue(seen.size() > 1, "delays should vary (jitter)");
+    }
+
+    @Test
+    void badRetrySettingsAreClampedInsteadOfThrowing()
+    {
+        handler.retryBaseDelayMs = -5;
+        handler.maxRetryDelayMs = -1;
+        assertEquals(0, handler.retryDelayMs(1));
+
+        handler.retryBaseDelayMs = Long.MAX_VALUE / 2;
+        handler.maxRetryDelayMs = Long.MAX_VALUE;
+        for (int attempt = 0; attempt <= 25; attempt++)
+            assertTrue(handler.retryDelayMs(attempt) >= 0);
+    }
+
+    @Test
+    void sendsRecordsThatFailEveryRetryToTheDeadLetterQueue()
+    {
+        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
+        db.sqsClient = sqs;
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
+        answerWith(request -> response(request, 0)); // always rejects the first record
+
+        post(events(2, 100));
+
+        ArgumentCaptor<SendMessageBatchRequest> captor = ArgumentCaptor.forClass(SendMessageBatchRequest.class);
+        verify(sqs, timeout(2_000)).sendMessageBatch(captor.capture());
+        assertEquals(db.deadLetterQueueUrl, captor.getValue().queueUrl());
+        SendMessageBatchRequestEntry message = captor.getValue().entries().get(0);
+        assertTrue(message.messageBody().startsWith("{") && message.messageBody().endsWith("}\n"), "body is the record's lines");
+        assertEquals("circleklift-impression", message.messageAttributes().get("stream").stringValue());
+        assertEquals("retries-exhausted", message.messageAttributes().get("reason").stringValue());
+    }
+
+    @Test
+    void sendsRecordsFromAFailedCallToTheDeadLetterQueue()
+    {
+        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
+        db.sqsClient = sqs;
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
+        when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenReturn(CompletableFuture.failedFuture(new RuntimeException("ResourceNotFoundException: stream not found")));
+
+        post(events(3, 100)); // limit off: 3 records
+
+        ArgumentCaptor<SendMessageBatchRequest> captor = ArgumentCaptor.forClass(SendMessageBatchRequest.class);
+        verify(sqs, timeout(2_000)).sendMessageBatch(captor.capture());
+        assertEquals(3, captor.getValue().entries().size(), "the 3 records go in one batch");
+        assertEquals("put-failed", captor.getValue().entries().get(0).messageAttributes().get("reason").stringValue());
+    }
+
+    @Test
+    void logsLostRecordsWhenTheDeadLetterSendFails() throws Exception
+    {
+        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
+        db.sqsClient = sqs;
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.failedFuture(new RuntimeException("AccessDenied")));
+        when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenReturn(CompletableFuture.failedFuture(new RuntimeException("ResourceNotFoundException")));
+
+        String lost = awaitLog("messages lost", () -> post(events(1, 100)));
+
+        assertTrue(lost.contains("dead-letter send failed") && lost.contains("AccessDenied"), lost);
+    }
+
+    @Test
     void returns201WithoutWaitingForFirehose()
     {
         when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenReturn(new CompletableFuture<>()); // never answers
@@ -367,6 +463,34 @@ class FirehosePostHandlerTest
     }
 
     // --- helpers ---
+
+    private static String awaitLog(String fragment, Runnable action) throws Exception
+    {
+        Logger logger = (Logger) LoggerFactory.getLogger(FirehoseDb.class);
+        CountDownLatch seen = new CountDownLatch(1);
+        AtomicReference<String> message = new AtomicReference<>();
+        AppenderBase<ILoggingEvent> appender = new AppenderBase<>()
+        {
+            @Override
+            protected void append(ILoggingEvent event)
+            {
+                if (event.getFormattedMessage().contains(fragment) && message.compareAndSet(null, event.getFormattedMessage()))
+                    seen.countDown();
+            }
+        };
+        appender.start();
+        logger.addAppender(appender);
+        try
+        {
+            action.run();
+            assertTrue(seen.await(2, TimeUnit.SECONDS), "expected a log containing '" + fragment + "'");
+            return message.get();
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+        }
+    }
 
     private Response post(List<Object> events)
     {
