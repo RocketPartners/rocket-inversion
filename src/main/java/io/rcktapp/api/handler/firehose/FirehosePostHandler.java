@@ -170,7 +170,7 @@ public class FirehosePostHandler implements Handler
         }
         catch (Exception e)
         {
-            e.printStackTrace();
+            log.error("Error putting records to firehose stream '{}'", streamName, e);
             throw new ApiException(SC.SC_500_INTERNAL_SERVER_ERROR, "Error putting records to firehose stream '" + streamName + "' - " + e.getMessage());
         }
 
@@ -231,16 +231,16 @@ public class FirehosePostHandler implements Handler
                 // Send what's already waiting first, to keep request order.
                 if (!batch.isEmpty())
                 {
-                    send(db, firehose, streamName, batch, 0);
+                    sendOrDeadLetter(db, firehose, streamName, batch);
                     batch = new ArrayList<>();
                     batchBytes = 0;
                 }
-                send(db, firehose, streamName, List.of(record), 0);
+                sendOrDeadLetter(db, firehose, streamName, List.of(record));
                 continue;
             }
             if (!batch.isEmpty() && (batch.size() >= batchMax || batchBytes + size > BATCH_MAX_BYTES))
             {
-                send(db, firehose, streamName, batch, 0);
+                sendOrDeadLetter(db, firehose, streamName, batch);
                 batch = new ArrayList<>();
                 batchBytes = 0;
             }
@@ -248,7 +248,24 @@ public class FirehosePostHandler implements Handler
             batchBytes += size;
         }
         if (!batch.isEmpty())
+            sendOrDeadLetter(db, firehose, streamName, batch);
+    }
+
+    /**
+     * Sends a batch; if the call throws before Firehose answers (closed client, SDK validation),
+     * dead-letters that batch instead of failing the request. Earlier batches may already be on
+     * their way, so a 500 would make the player resend them and duplicate rows.
+     */
+    void sendOrDeadLetter(FirehoseDb db, FirehoseAsyncClient firehose, String streamName, List<Record> batch)
+    {
+        try
+        {
             send(db, firehose, streamName, batch, 0);
+        }
+        catch (Exception e)
+        {
+            db.deadLetter(streamName, batch, "send-failed", e.toString(), eventSeparator());
+        }
     }
 
     /**
@@ -267,7 +284,7 @@ public class FirehosePostHandler implements Handler
                         if (error != null)
                         {
                             unhandled = null;
-                            db.deadLetter(streamName, records, "put-failed", error.toString());
+                            db.deadLetter(streamName, records, "put-failed", error.toString(), eventSeparator());
                             return;
                         }
 
@@ -288,6 +305,16 @@ public class FirehosePostHandler implements Handler
                             }
                         }
 
+                        // a record with no response entry has an unknown outcome: treat it as failed so it's retried or dead-lettered
+                        for (int i = entries.size(); i < records.size(); i++)
+                        {
+                            failed.add(records.get(i));
+                            if (lastError == null)
+                                lastError = "no response entry";
+                        }
+
+                        if (failed.size() != failedPutCount)
+                            log.warn("Firehose reported {} failed records to '{}', but {} were found failed ({} response entries for {} records)", failedPutCount, streamName, failed.size(), entries.size(), records.size());
                         if (failed.isEmpty())
                             return;
                         unhandled = failed;
@@ -295,7 +322,7 @@ public class FirehosePostHandler implements Handler
                         if (attempt >= maxRetries)
                         {
                             unhandled = null;
-                            db.deadLetter(streamName, failed, "retries-exhausted", "rejected after " + attempt + " retries. Last error " + lastError);
+                            db.deadLetter(streamName, failed, "retries-exhausted", "rejected after " + attempt + " retries. Last error " + lastError, eventSeparator());
                             return;
                         }
 
@@ -309,20 +336,32 @@ public class FirehosePostHandler implements Handler
                             catch (Exception e)
                             {
                                 // e.g. the client was closed: putRecordBatch throws before returning a future
-                                db.deadLetter(streamName, failed, "retry-failed", e.toString());
+                                db.deadLetter(streamName, failed, "retry-failed", e.toString(), eventSeparator());
                             }
-                        }, delay);
+                        }, delay, eventSeparator());
                         if (!scheduled)
-                            db.deadLetter(streamName, failed, "shutdown", "retry not scheduled during shutdown");
+                            db.deadLetter(streamName, failed, "shutdown", "retry not scheduled during shutdown", eventSeparator());
                         unhandled = null;
                     }
                     catch (Exception e)
                     {
                         log.error("Error handling Firehose response for '{}'", streamName, e);
                         if (unhandled != null)
-                            db.deadLetter(streamName, unhandled, "handler-error", e.toString());
+                            db.deadLetter(streamName, unhandled, "handler-error", e.toString(), eventSeparator());
                     }
                 }));
+    }
+
+    /**
+     * The byte that ends each event in a record, so lost records can be split and counted by event.
+     * Null when events aren't one per single-byte-separated line (pretty-printed JSON, multi-byte separator).
+     */
+    Byte eventSeparator()
+    {
+        if (prettyPrint || separator == null)
+            return null;
+        byte[] bytes = separator.getBytes(StandardCharsets.UTF_8);
+        return bytes.length == 1 ? bytes[0] : null;
     }
 
     /** Full jitter: a random delay between 0 and min(maxRetryDelayMs, retryBaseDelayMs * 2^attempt). */

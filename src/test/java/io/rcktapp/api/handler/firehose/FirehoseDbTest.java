@@ -114,6 +114,51 @@ class FirehoseDbTest
     }
 
     @Test
+    void countsEventsNotRecords()
+    {
+        assertEquals(3, FirehoseDb.eventCount("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(2, FirehoseDb.eventCount("{\"a\":1}\n{\"a\":2}".getBytes(StandardCharsets.UTF_8)), "last line without a newline");
+        assertEquals(0, FirehoseDb.eventCount(new byte[0]));
+    }
+
+    @Test
+    void splitsOnTheHandlersSeparator()
+    {
+        db.deadLetterMaxMessageBytes = 10;
+
+        List<byte[]> chunks = db.splitAtLines("aaaa,bbbb,cccc,".getBytes(StandardCharsets.UTF_8), "s", "r", (byte) ',');
+
+        assertEquals(List.of("aaaa,bbbb,", "cccc,"), chunks.stream().map(b -> new String(b, StandardCharsets.UTF_8)).toList());
+        assertEquals(3, FirehoseDb.eventCount("aaaa,bbbb,cccc,".getBytes(StandardCharsets.UTF_8), (byte) ','));
+    }
+
+    @Test
+    void withNoKnownSeparatorAnOversizedRecordIsNotSplit() throws Exception
+    {
+        db.deadLetterMaxMessageBytes = 10;
+        String pretty = "{\n  \"id\": \"a\"\n}\n"; // one pretty-printed event spanning lines, 18 bytes
+
+        db.deadLetter("circleklift-impression", List.of(record(pretty)), "put-failed", "test", null).get(1, TimeUnit.SECONDS);
+
+        verify(sqs, never()).sendMessageBatch(any(SendMessageBatchRequest.class));
+    }
+
+    @Test
+    void deadLetterNeverThrowsEvenIfTheSqsClientCannotBeBuilt() throws Exception
+    {
+        FirehoseDb broken = new FirehoseDb()
+        {
+            @Override
+            public SqsAsyncClient getSqsClient()
+            {
+                throw new IllegalStateException("Unable to load region");
+            }
+        };
+
+        broken.deadLetter("circleklift-impression", records("a"), "put-failed", "test").get(1, TimeUnit.SECONDS);
+    }
+
+    @Test
     void withoutAQueueLostRecordsAreOnlyLogged() throws Exception
     {
         db.deadLetterQueueUrl = null;

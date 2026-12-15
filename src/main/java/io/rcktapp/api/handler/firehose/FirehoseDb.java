@@ -80,6 +80,9 @@ public class FirehoseDb extends Db
     */
    protected int    deadLetterMaxMessageBytes = 1_040_000;
 
+   /** The default event separator: newline-delimited JSON. */
+   static final Byte NEWLINE = (byte) '\n';
+
    /** SQS SendMessageBatch limits: 10 messages, 1 MiB in total; leave room for the attributes. */
    static final int SQS_BATCH_MAX_ENTRIES = 10;
    static final int SQS_BATCH_MAX_BYTES   = 1_040_000;
@@ -99,11 +102,13 @@ public class FirehoseDb extends Db
    {
       final String       streamName;
       final List<Record> records;
+      final Byte         eventSeparator;
 
-      PendingRetry(String streamName, List<Record> records)
+      PendingRetry(String streamName, List<Record> records, Byte eventSeparator)
       {
          this.streamName = streamName;
          this.records = records;
+         this.eventSeparator = eventSeparator;
       }
    }
 
@@ -213,10 +218,16 @@ public class FirehoseDb extends Db
     */
    public boolean scheduleRetry(String streamName, List<Record> records, Runnable retry, long delayMs)
    {
+      return scheduleRetry(streamName, records, retry, delayMs, NEWLINE);
+   }
+
+   /** As scheduleRetry(...), with the event separator used if the retry is dead-lettered at shutdown. */
+   public boolean scheduleRetry(String streamName, List<Record> records, Runnable retry, long delayMs, Byte eventSeparator)
+   {
       if (shuttingDown)
          return false;
 
-      PendingRetry pending = new PendingRetry(streamName, records);
+      PendingRetry pending = new PendingRetry(streamName, records, eventSeparator);
       pendingRetries.add(pending);
       try
       {
@@ -264,10 +275,43 @@ public class FirehoseDb extends Db
     */
    public CompletableFuture<Void> deadLetter(String streamName, List<Record> records, String reason, String detail)
    {
+      return deadLetter(streamName, records, reason, detail, NEWLINE);
+   }
+
+   /**
+    * As deadLetter(...), for records whose events are separated by eventSeparator. Pass null when
+    * events aren't one per separator-terminated line (e.g. pretty-printed JSON): records are then
+    * never split, and counts are records.
+    */
+   public CompletableFuture<Void> deadLetter(String streamName, List<Record> records, String reason, String detail, Byte eventSeparator)
+   {
+      try
+      {
+         return sendToDeadLetterQueue(streamName, records, reason, detail, eventSeparator);
+      }
+      catch (Exception e)
+      {
+         log.error("Firehose: {} records lost for '{}' ({}): dead-letter failed: {}. {}", records.size(), streamName, reason, e.toString(), detail);
+         return CompletableFuture.completedFuture(null);
+      }
+   }
+
+   private CompletableFuture<Void> sendToDeadLetterQueue(String streamName, List<Record> records, String reason, String detail, Byte eventSeparator)
+   {
+      // with aggregation one record holds many events, so report events (and bytes), not just records
+      int events = 0;
+      long bytesTotal = 0;
+      for (Record record : records)
+      {
+         byte[] bytes = record.data().asByteArrayUnsafe();
+         events += eventCount(bytes, eventSeparator);
+         bytesTotal += bytes.length;
+      }
+
       SqsAsyncClient sqs = getSqsClient();
       if (sqs == null)
       {
-         log.error("Firehose: {} records lost for '{}' ({}): {}", records.size(), streamName, reason, detail);
+         log.error("Firehose: {} events ({} records, {} bytes) lost for '{}' ({}): {}", events, records.size(), bytesTotal, streamName, reason, detail);
          return CompletableFuture.completedFuture(null);
       }
 
@@ -277,11 +321,13 @@ public class FirehoseDb extends Db
          byte[] bytes = record.data().asByteArrayUnsafe();
          if (bytes.length <= deadLetterMaxMessageBytes)
             bodies.add(bytes);
+         else if (eventSeparator != null)
+            bodies.addAll(splitAtLines(bytes, streamName, reason, eventSeparator));
          else
-            bodies.addAll(splitAtLines(bytes, streamName, reason));
+            log.error("Firehose: 1 records ({} bytes) lost for '{}' ({}): larger than the dead-letter message limit and its events can't be split safely", bytes.length, streamName, reason);
       }
 
-      log.warn("Firehose: sending {} records for '{}' to the dead-letter queue as {} messages ({}): {}", records.size(), streamName, bodies.size(), reason, detail);
+      log.warn("Firehose: sending {} events ({} records, {} bytes) for '{}' to the dead-letter queue as {} messages ({}): {}", events, records.size(), bytesTotal, streamName, bodies.size(), reason, detail);
 
       List<CompletableFuture<?>> sends = new ArrayList<>();
       List<SendMessageBatchRequestEntry> entries = new ArrayList<>();
@@ -290,7 +336,7 @@ public class FirehoseDb extends Db
       {
          if (!entries.isEmpty() && (entries.size() >= SQS_BATCH_MAX_ENTRIES || entriesBytes + body.length > Math.min(SQS_BATCH_MAX_BYTES, deadLetterMaxMessageBytes)))
          {
-            sends.add(sendBatch(sqs, streamName, reason, entries));
+            sends.add(sendBatch(sqs, streamName, reason, entries, eventSeparator));
             entries = new ArrayList<>();
             entriesBytes = 0;
          }
@@ -302,12 +348,12 @@ public class FirehoseDb extends Db
          entriesBytes += body.length;
       }
       if (!entries.isEmpty())
-         sends.add(sendBatch(sqs, streamName, reason, entries));
+         sends.add(sendBatch(sqs, streamName, reason, entries, eventSeparator));
 
       return CompletableFuture.allOf(sends.toArray(new CompletableFuture[0])).handle((ok, error) -> null);
    }
 
-   private CompletableFuture<?> sendBatch(SqsAsyncClient sqs, String streamName, String reason, List<SendMessageBatchRequestEntry> entries)
+   private CompletableFuture<?> sendBatch(SqsAsyncClient sqs, String streamName, String reason, List<SendMessageBatchRequestEntry> entries, Byte eventSeparator)
    {
       SendMessageBatchRequest request = SendMessageBatchRequest.builder().queueUrl(deadLetterQueueUrl).entries(entries).build();
       try
@@ -315,16 +361,22 @@ public class FirehoseDb extends Db
          return track(sqs.sendMessageBatch(request).whenComplete((response, error) -> {
             if (error != null)
             {
-               log.error("Firehose: {} messages lost for '{}' ({}): dead-letter send failed: {}", entries.size(), streamName, reason, error.toString());
+               log.error("Firehose: {} events ({} messages) lost for '{}' ({}): dead-letter send failed: {}", eventCount(entries, eventSeparator), entries.size(), streamName, reason, error.toString());
                return;
             }
             for (BatchResultErrorEntry failed : response.failed())
-               log.error("Firehose: 1 messages lost for '{}' ({}): dead-letter send failed: {} {}", streamName, reason, failed.code(), failed.message());
+            {
+               List<SendMessageBatchRequestEntry> lost = new ArrayList<>();
+               for (SendMessageBatchRequestEntry entry : entries)
+                  if (entry.id().equals(failed.id()))
+                     lost.add(entry);
+               log.error("Firehose: {} events (1 messages) lost for '{}' ({}): dead-letter send failed: {} {}", eventCount(lost, eventSeparator), streamName, reason, failed.code(), failed.message());
+            }
          }));
       }
       catch (Exception e)
       {
-         log.error("Firehose: {} messages lost for '{}' ({}): dead-letter send failed: {}", entries.size(), streamName, reason, e.toString());
+         log.error("Firehose: {} events ({} messages) lost for '{}' ({}): dead-letter send failed: {}", eventCount(entries, eventSeparator), entries.size(), streamName, reason, e.toString());
          return CompletableFuture.completedFuture(null);
       }
    }
@@ -332,12 +384,18 @@ public class FirehoseDb extends Db
    /** Splits newline-delimited bytes into chunks of whole lines, each at most deadLetterMaxMessageBytes. */
    List<byte[]> splitAtLines(byte[] bytes, String streamName, String reason)
    {
+      return splitAtLines(bytes, streamName, reason, NEWLINE);
+   }
+
+   /** Splits bytes into chunks of whole events (each ending in eventSeparator), each at most deadLetterMaxMessageBytes. */
+   List<byte[]> splitAtLines(byte[] bytes, String streamName, String reason, byte eventSeparator)
+   {
       List<byte[]> chunks = new ArrayList<>();
       int chunkStart = 0;
       int lineStart = 0;
       for (int i = 0; i < bytes.length; i++)
       {
-         if (bytes[i] != '\n' && i != bytes.length - 1)
+         if (bytes[i] != eventSeparator && i != bytes.length - 1)
             continue;
 
          int lineEnd = i + 1; // exclusive, includes the newline
@@ -345,7 +403,7 @@ public class FirehoseDb extends Db
          {
             if (lineStart > chunkStart)
                chunks.add(java.util.Arrays.copyOfRange(bytes, chunkStart, lineStart));
-            log.error("Firehose: 1 events lost for '{}' ({}): one event of {} bytes is larger than the dead-letter message limit", streamName, reason, lineEnd - lineStart);
+            log.error("Firehose: 1 events ({} bytes) lost for '{}' ({}): the event is larger than the dead-letter message limit", lineEnd - lineStart, streamName, reason);
             chunkStart = lineEnd;
          }
          else if (lineEnd - chunkStart > deadLetterMaxMessageBytes)
@@ -358,6 +416,34 @@ public class FirehoseDb extends Db
       if (chunkStart < bytes.length)
          chunks.add(java.util.Arrays.copyOfRange(bytes, chunkStart, bytes.length));
       return chunks;
+   }
+
+   /** Events in newline-delimited bytes: one per line, counting a last line without a newline. */
+   static int eventCount(byte[] bytes)
+   {
+      return eventCount(bytes, NEWLINE);
+   }
+
+   /** Events in bytes separated by eventSeparator; with no known separator, the bytes count as one record. */
+   static int eventCount(byte[] bytes, Byte eventSeparator)
+   {
+      if (eventSeparator == null)
+         return bytes.length > 0 ? 1 : 0;
+      int count = 0;
+      for (byte b : bytes)
+         if (b == eventSeparator)
+            count++;
+      if (bytes.length > 0 && bytes[bytes.length - 1] != eventSeparator)
+         count++;
+      return count;
+   }
+
+   private static int eventCount(List<SendMessageBatchRequestEntry> entries, Byte eventSeparator)
+   {
+      int count = 0;
+      for (SendMessageBatchRequestEntry entry : entries)
+         count += eventCount(entry.messageBody().getBytes(StandardCharsets.UTF_8), eventSeparator);
+      return count;
    }
 
    private static MessageAttributeValue attribute(String value)
@@ -401,7 +487,7 @@ public class FirehoseDb extends Db
       for (PendingRetry pending : new ArrayList<>(pendingRetries))
       {
          if (pendingRetries.remove(pending))
-            deadLetter(pending.streamName, pending.records, "shutdown", "retry not sent before shutdown");
+            deadLetter(pending.streamName, pending.records, "shutdown", "retry not sent before shutdown", pending.eventSeparator);
       }
 
       closeQuietly(firehoseClient);

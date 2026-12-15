@@ -341,7 +341,7 @@ class FirehosePostHandlerTest
             @Override
             protected void append(ILoggingEvent event)
             {
-                if (event.getFormattedMessage().contains("records lost"))
+                if (event.getFormattedMessage().contains("lost for"))
                 {
                     lostMessage.set(event.getFormattedMessage());
                     lost.countDown();
@@ -362,8 +362,8 @@ class FirehosePostHandlerTest
 
             post(events(3, 100));
 
-            assertTrue(lost.await(2, TimeUnit.SECONDS), "expected a 'records lost' error");
-            assertTrue(lostMessage.get().contains("1 records lost") && lostMessage.get().contains("client is closed"), lostMessage.get());
+            assertTrue(lost.await(2, TimeUnit.SECONDS), "expected a 'lost for' error");
+            assertTrue(lostMessage.get().contains("1 events (1 records") && lostMessage.get().contains("client is closed"), lostMessage.get());
         }
         finally
         {
@@ -447,9 +447,73 @@ class FirehosePostHandlerTest
         when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.failedFuture(new RuntimeException("AccessDenied")));
         when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenReturn(CompletableFuture.failedFuture(new RuntimeException("ResourceNotFoundException")));
 
-        String lost = awaitLog("messages lost", () -> post(events(1, 100)));
+        String lost = awaitLog(FirehoseDb.class, "lost for", () -> post(events(1, 100)));
 
         assertTrue(lost.contains("dead-letter send failed") && lost.contains("AccessDenied"), lost);
+    }
+
+    @Test
+    void warnsWhenFailedPutCountDoesNotMatchTheEntries() throws Exception
+    {
+        answerWith(request -> PutRecordBatchResponse.builder().failedPutCount(1) // says 1 failed...
+                .requestResponses(request.records().stream().map(r -> PutRecordBatchResponseEntry.builder().recordId("x").build()).toList()) // ...but no entry has an error
+                .build());
+
+        String warning = awaitLog(FirehosePostHandler.class, "Firehose reported", () -> post(events(3, 100)));
+
+        assertTrue(warning.contains("1 failed records") && warning.contains("but 0 were found failed"), warning);
+        verify(firehose, after(200).times(1)).putRecordBatch(any(PutRecordBatchRequest.class)); // nothing to retry
+    }
+
+    @Test
+    void retriesRecordsThatHaveNoResponseEntry()
+    {
+        List<PutRecordBatchRequest> seen = new ArrayList<>();
+        answerWith(request -> {
+            seen.add(request);
+            if (seen.size() > 1)
+                return response(request, -1);
+            // first answer: 1 failed, but only 2 entries for 3 records, none with an error code
+            return PutRecordBatchResponse.builder().failedPutCount(1)
+                    .requestResponses(PutRecordBatchResponseEntry.builder().recordId("a").build(), PutRecordBatchResponseEntry.builder().recordId("b").build())
+                    .build();
+        });
+
+        post(events(3, 100));
+
+        List<PutRecordBatchRequest> sent = captureCalls(2);
+        assertEquals(1, sent.get(1).records().size(), "only the record with no response entry is retried");
+        assertEquals(sent.get(0).records().get(2), sent.get(1).records().get(0));
+    }
+
+    @Test
+    void prettyPrintedEventsAreNotSplitOrCountedByLine()
+    {
+        handler.prettyPrint = true;
+        assertEquals(null, handler.eventSeparator());
+        handler.prettyPrint = false;
+        handler.separator = "\n";
+        assertEquals((byte) '\n', handler.eventSeparator());
+        handler.separator = ",";
+        assertEquals((byte) ',', handler.eventSeparator());
+        handler.separator = "\r\n";
+        assertEquals(null, handler.eventSeparator(), "multi-byte separators aren't split on");
+    }
+
+    @Test
+    void deadLettersABatchWhoseSendThrowsInsteadOfReturning500()
+    {
+        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
+        db.sqsClient = sqs;
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
+        when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenThrow(new IllegalStateException("client is closed"));
+
+        Response res = post(events(3, 100));
+
+        assertEquals(201, res.getStatusCode(), "earlier batches may be on their way, so no 500 (the player would resend them)");
+        ArgumentCaptor<SendMessageBatchRequest> captor = ArgumentCaptor.forClass(SendMessageBatchRequest.class);
+        verify(sqs, timeout(2_000)).sendMessageBatch(captor.capture());
+        assertEquals("send-failed", captor.getValue().entries().get(0).messageAttributes().get("reason").stringValue());
     }
 
     @Test
@@ -464,9 +528,9 @@ class FirehosePostHandlerTest
 
     // --- helpers ---
 
-    private static String awaitLog(String fragment, Runnable action) throws Exception
+    private static String awaitLog(Class<?> source, String fragment, Runnable action) throws Exception
     {
-        Logger logger = (Logger) LoggerFactory.getLogger(FirehoseDb.class);
+        Logger logger = (Logger) LoggerFactory.getLogger(source);
         CountDownLatch seen = new CountDownLatch(1);
         AtomicReference<String> message = new AtomicReference<>();
         AppenderBase<ILoggingEvent> appender = new AppenderBase<>()
