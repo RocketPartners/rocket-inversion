@@ -13,7 +13,7 @@ project.docsDirName = '../docs/0.3.x/'
 
 configurations.all { resolutionStrategy.cacheChangingModulesFor 0, 'seconds' }
 
-version = '0.3.27'
+version = '0.3.28'
 group = 'com.github.RocketPartners'
 sourceCompatibility = JavaVersion.VERSION_17
 targetCompatibility = JavaVersion.VERSION_17
@@ -124,16 +124,15 @@ dependencies {
 
     // api("com.github.wellsb1:fort_fusion_vtl:66afa082b5") { changing = true }
     api("com.github.wellsb1:fort_fusion_vtl:1.0.0")
+    // fort_fusion_vtl pulls in commons-beanutils 1.9.3 (CVE-2019-10086, CVE-2025-48734)
+    api group: 'commons-beanutils', name: 'commons-beanutils', version: '1.11.0'
 
-    api group: 'org.bouncycastle', name: 'bcprov-jdk15on', version: '1.55'
-
-    api group: 'com.mchange', name: 'c3p0', version: '0.9.5.2'
-    api group: 'com.mchange', name: 'mchange-commons-java', version: '0.2.11'
+    api group: 'com.mchange', name: 'c3p0', version: '0.15.1'
+    api group: 'com.mchange', name: 'mchange-commons-java', version: '0.7.1'
 
     api group: 'commons-codec', name: 'commons-codec', version: '1.10'
     api group: 'commons-collections', name: 'commons-collections', version: '3.2.1'
     api group: 'org.apache.commons', name: 'commons-csv', version: '1.4'
-    api group: 'commons-httpclient', name: 'commons-httpclient', version: '3.1'
     api group: 'org.apache.commons', name: 'commons-lang3', version: '3.4'
 
     api group: 'com.zaxxer', name: 'HikariCP', version: '3.3.1'
@@ -156,7 +155,10 @@ dependencies {
     // https://stackoverflow.com/questions/52884036/java-sql-sqlnontransientexception-amazonjdbc10900-not-all-parameters-have
     api group: 'com.amazon.redshift', name: 'redshift-jdbc42-no-awssdk', version: '1.2.10.1009'
 
-    api group: 'com.auth0', name: 'java-jwt', version: '3.1.0'
+    // java-jwt declares bcprov-jdk15on 1.55 (CVE-2016-1000346 and others) but never uses it
+    api(group: 'com.auth0', name: 'java-jwt', version: '3.1.0') {
+        exclude group: 'org.bouncycastle', module: 'bcprov-jdk15on'
+    }
 
     api group: 'ch.qos.logback', name: 'logback-classic', version: '1.1.11'
 
