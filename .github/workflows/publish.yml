@@ -1,0 +1,28 @@
+name: Publish package
+
+on: [ workflow_dispatch ]
+
+jobs:
+  Publish:
+    runs-on: ubuntu-latest
+    env:
+      GHP_USER: ${{ secrets.GHP_USER }}
+      GHP_PASSWORD: ${{ secrets.GHP_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v3
+        with:
+          distribution: corretto
+          java-version: '17'
+
+      - name: Assemble
+        run: ./gradlew clean assemble
+
+      - name: Test
+        run: ./gradlew test
+
+      - name: Publish package
+        run: ./gradlew publish
