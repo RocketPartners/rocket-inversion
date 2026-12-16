@@ -50,9 +50,6 @@ jobs:
           path: "build/test-results/test/TEST-*.xml"
           reporter: java-junit
 
-      - name: Publish package
-        run: ./gradlew publish
-
       - name: Update Slack
         if: always()
         continue-on-error: true
