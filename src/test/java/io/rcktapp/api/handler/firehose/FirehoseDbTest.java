@@ -1,5 +1,6 @@
 package io.rcktapp.api.handler.firehose;
 
+import io.forty11.j.J;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -38,6 +39,8 @@ import static org.mockito.Mockito.verify;
 @ExtendWith(MockitoExtension.class)
 class FirehoseDbTest
 {
+    private static final byte NEWLINE = '\n';
+
     @Mock private FirehoseAsyncClient firehose;
     @Mock private SqsAsyncClient      sqs;
 
@@ -63,7 +66,7 @@ class FirehoseDbTest
         for (int i = 0; i < 25; i++)
             records.add(record("{\"id\":" + i + "}\n"));
 
-        db.deadLetter("circleklift-impression", records, "put-failed", "test").get(1, TimeUnit.SECONDS);
+        db.deadLetter("circleklift-impression", records, "put-failed", "test", NEWLINE).get(1, TimeUnit.SECONDS);
 
         ArgumentCaptor<SendMessageBatchRequest> captor = ArgumentCaptor.forClass(SendMessageBatchRequest.class);
         verify(sqs, times(3)).sendMessageBatch(captor.capture());
@@ -80,7 +83,7 @@ class FirehoseDbTest
         db.deadLetterMaxMessageBytes = 50;
         String line = "{\"pad\":\"" + "x".repeat(20) + "\"}\n"; // 31 bytes, so only one fits per batch
 
-        db.deadLetter("circleklift-impression", List.of(record(line), record(line), record(line)), "put-failed", "test").get(1, TimeUnit.SECONDS);
+        db.deadLetter("circleklift-impression", List.of(record(line), record(line), record(line)), "put-failed", "test", NEWLINE).get(1, TimeUnit.SECONDS);
 
         verify(sqs, times(3)).sendMessageBatch(any(SendMessageBatchRequest.class));
     }
@@ -92,7 +95,7 @@ class FirehoseDbTest
         String line = "{\"pad\":\"" + "x".repeat(20) + "\"}\n"; // 31 bytes
         String record = line + line + line;
 
-        db.deadLetter("circleklift-impression", List.of(record(record)), "put-failed", "test").get(1, TimeUnit.SECONDS);
+        db.deadLetter("circleklift-impression", List.of(record(record)), "put-failed", "test", NEWLINE).get(1, TimeUnit.SECONDS);
 
         ArgumentCaptor<SendMessageBatchRequest> captor = ArgumentCaptor.forClass(SendMessageBatchRequest.class);
         verify(sqs, times(3)).sendMessageBatch(captor.capture()); // one 31-byte message per 50-byte batch
@@ -107,7 +110,7 @@ class FirehoseDbTest
         String small = "{\"id\":1}\n";
         String huge = "{\"pad\":\"" + "x".repeat(100) + "\"}\n";
 
-        List<byte[]> chunks = db.splitAtLines((small + huge + small).getBytes(StandardCharsets.UTF_8), "s", "r");
+        List<byte[]> chunks = db.splitAtLines((small + huge + small).getBytes(StandardCharsets.UTF_8), "s", "r", NEWLINE);
 
         List<String> text = chunks.stream().map(b -> new String(b, StandardCharsets.UTF_8)).toList();
         assertEquals(List.of(small, small), text);
@@ -116,9 +119,9 @@ class FirehoseDbTest
     @Test
     void countsEventsNotRecords()
     {
-        assertEquals(3, FirehoseDb.eventCount("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".getBytes(StandardCharsets.UTF_8)));
-        assertEquals(2, FirehoseDb.eventCount("{\"a\":1}\n{\"a\":2}".getBytes(StandardCharsets.UTF_8)), "last line without a newline");
-        assertEquals(0, FirehoseDb.eventCount(new byte[0]));
+        assertEquals(3, FirehoseDb.eventCount("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".getBytes(StandardCharsets.UTF_8), NEWLINE));
+        assertEquals(2, FirehoseDb.eventCount("{\"a\":1}\n{\"a\":2}".getBytes(StandardCharsets.UTF_8), NEWLINE), "last line without a newline");
+        assertEquals(0, FirehoseDb.eventCount(new byte[0], NEWLINE));
     }
 
     @Test
@@ -155,7 +158,7 @@ class FirehoseDbTest
             }
         };
 
-        broken.deadLetter("circleklift-impression", records("a"), "put-failed", "test").get(1, TimeUnit.SECONDS);
+        broken.deadLetter("circleklift-impression", records("a"), "put-failed", "test", NEWLINE).get(1, TimeUnit.SECONDS);
     }
 
     @Test
@@ -163,7 +166,7 @@ class FirehoseDbTest
     {
         db.deadLetterQueueUrl = null;
 
-        db.deadLetter("circleklift-impression", List.of(record("{\"id\":\"a\"}\n")), "retries-exhausted", "test").get(1, TimeUnit.SECONDS);
+        db.deadLetter("circleklift-impression", List.of(record("{\"id\":\"a\"}\n")), "retries-exhausted", "test", NEWLINE).get(1, TimeUnit.SECONDS);
 
         verify(sqs, never()).sendMessageBatch(any(SendMessageBatchRequest.class));
     }
@@ -174,7 +177,7 @@ class FirehoseDbTest
     void shutdownLetsRetriesDueWithinTheWaitRun() throws Exception
     {
         CountDownLatch ran = new CountDownLatch(1);
-        assertTrue(db.scheduleRetry("circleklift-impression", records("a"), ran::countDown, 50));
+        assertTrue(db.scheduleRetry("circleklift-impression", records("a"), ran::countDown, 50, NEWLINE));
 
         db.shutdown();
 
@@ -186,7 +189,7 @@ class FirehoseDbTest
     void shutdownSendsRetriesThatNeverRanToTheDeadLetterQueue()
     {
         AtomicBoolean ran = new AtomicBoolean(false);
-        db.scheduleRetry("circleklift-impression", records("a"), () -> ran.set(true), 60_000);
+        db.scheduleRetry("circleklift-impression", records("a"), () -> ran.set(true), 60_000, NEWLINE);
 
         db.shutdown();
 
@@ -202,9 +205,9 @@ class FirehoseDbTest
     void shutdownWaitsForOutstandingCallsBeforeClosing() throws Exception
     {
         CompletableFuture<Void> call = new CompletableFuture<>();
-        db.track(call.whenComplete((r, e) -> db.deadLetter("circleklift-impression", records("a"), "put-failed", "late failure")));
+        db.track(call.whenComplete((r, e) -> db.deadLetter("circleklift-impression", records("a"), "put-failed", "late failure", NEWLINE)));
         new Thread(() -> {
-            sleep(100);
+            J.sleep(100);
             call.completeExceptionally(new RuntimeException("ServiceUnavailable"));
         }).start();
 
@@ -221,7 +224,7 @@ class FirehoseDbTest
     {
         db.retryShutdownWaitMs = 100;
         CompletableFuture<Void> call = new CompletableFuture<>(); // never answers on its own
-        db.track(call.whenComplete((r, e) -> db.deadLetter("circleklift-impression", records("a"), "put-failed", String.valueOf(e))));
+        db.track(call.whenComplete((r, e) -> db.deadLetter("circleklift-impression", records("a"), "put-failed", String.valueOf(e), NEWLINE)));
         doAnswer(inv -> call.completeExceptionally(new IllegalStateException("client closed"))).when(firehose).close();
 
         db.shutdown();
@@ -237,7 +240,7 @@ class FirehoseDbTest
     {
         db.shutdown();
 
-        assertFalse(db.scheduleRetry("circleklift-impression", records("a"), () -> {}, 10));
+        assertFalse(db.scheduleRetry("circleklift-impression", records("a"), () -> {}, 10, NEWLINE));
     }
 
     @Test
@@ -267,17 +270,5 @@ class FirehoseDbTest
     private static Record record(String text)
     {
         return Record.builder().data(SdkBytes.fromByteArray(text.getBytes(StandardCharsets.UTF_8))).build();
-    }
-
-    private static void sleep(long ms)
-    {
-        try
-        {
-            Thread.sleep(ms);
-        }
-        catch (InterruptedException e)
-        {
-            Thread.currentThread().interrupt();
-        }
     }
 }

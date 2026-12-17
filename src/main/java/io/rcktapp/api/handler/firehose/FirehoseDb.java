@@ -4,12 +4,11 @@ import org.atteo.evo.inflector.English;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.firehose.FirehoseAsyncClient;
-import software.amazon.awssdk.services.firehose.FirehoseAsyncClientBuilder;
 import software.amazon.awssdk.services.firehose.model.Record;
 import software.amazon.awssdk.services.sqs.SqsAsyncClient;
-import software.amazon.awssdk.services.sqs.SqsAsyncClientBuilder;
 import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
 import software.amazon.awssdk.services.sqs.model.MessageAttributeValue;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
@@ -80,23 +79,19 @@ public class FirehoseDb extends Db
     */
    protected int    deadLetterMaxMessageBytes = 1_040_000;
 
-   /** The default event separator: newline-delimited JSON. */
-   static final Byte NEWLINE = (byte) '\n';
-
    /** SQS SendMessageBatch limits: 10 messages, 1 MiB in total; leave room for the attributes. */
    static final int SQS_BATCH_MAX_ENTRIES = 10;
    static final int SQS_BATCH_MAX_BYTES   = 1_040_000;
 
-   FirehoseAsyncClient firehoseClient = null;
-   SqsAsyncClient      sqsClient      = null;
+   // runtime state is transient so the config loader skips it
+   transient FirehoseAsyncClient firehoseClient = null;
+   transient SqsAsyncClient      sqsClient      = null;
 
-   private ScheduledExecutorService             retryScheduler = null;
-   private volatile boolean                     shuttingDown   = false;
-   private volatile boolean                     sqsClosed      = false;
-   private final Set<PendingRetry>              pendingRetries = ConcurrentHashMap.newKeySet();
-   // raw element type on purpose: Configurator.ApiIncluder casts each Db collection field's element type to Class
-   @SuppressWarnings("rawtypes")
-   private final Set<CompletableFuture>         inFlight       = ConcurrentHashMap.newKeySet();
+   private transient ScheduledExecutorService          retryScheduler = null;
+   private transient volatile boolean                  shuttingDown   = false;
+   private transient volatile boolean                  sqsClosed      = false;
+   private final transient Set<PendingRetry>           pendingRetries = ConcurrentHashMap.newKeySet();
+   private final transient Set<CompletableFuture<?>>   inFlight       = ConcurrentHashMap.newKeySet();
 
    private static final class PendingRetry
    {
@@ -165,17 +160,7 @@ public class FirehoseDb extends Db
          {
             if (this.firehoseClient == null)
             {
-               FirehoseAsyncClientBuilder builder = FirehoseAsyncClient.builder();
-               if (!J.empty(awsRegion))
-                  builder.region(Region.of(awsRegion));
-
-               if (!J.empty(awsAccessKey) && !J.empty(awsSecretKey))
-               {
-                  AwsBasicCredentials creds = AwsBasicCredentials.create(awsAccessKey, awsSecretKey);
-                  builder.credentialsProvider(StaticCredentialsProvider.create(creds));
-               }
-
-               firehoseClient = builder.build();
+               firehoseClient = buildClient(FirehoseAsyncClient.builder());
             }
          }
       }
@@ -195,33 +180,32 @@ public class FirehoseDb extends Db
          {
             if (this.sqsClient == null && !sqsClosed)
             {
-               SqsAsyncClientBuilder builder = SqsAsyncClient.builder();
-               if (!J.empty(awsRegion))
-                  builder.region(Region.of(awsRegion));
-
-               if (!J.empty(awsAccessKey) && !J.empty(awsSecretKey))
-               {
-                  AwsBasicCredentials creds = AwsBasicCredentials.create(awsAccessKey, awsSecretKey);
-                  builder.credentialsProvider(StaticCredentialsProvider.create(creds));
-               }
-
-               sqsClient = builder.build();
+               sqsClient = buildClient(SqsAsyncClient.builder());
             }
          }
       }
       return sqsClient;
    }
 
-   /**
-    * Runs a retry after delayMs on this Db's retry thread. Returns false when the Db is shutting
-    * down; the caller should then treat the records as lost.
-    */
-   public boolean scheduleRetry(String streamName, List<Record> records, Runnable retry, long delayMs)
+   private <B extends AwsClientBuilder<B, C>, C> C buildClient(B builder)
    {
-      return scheduleRetry(streamName, records, retry, delayMs, NEWLINE);
+      if (!J.empty(awsRegion))
+         builder.region(Region.of(awsRegion));
+
+      if (!J.empty(awsAccessKey) && !J.empty(awsSecretKey))
+      {
+         AwsBasicCredentials creds = AwsBasicCredentials.create(awsAccessKey, awsSecretKey);
+         builder.credentialsProvider(StaticCredentialsProvider.create(creds));
+      }
+
+      return builder.build();
    }
 
-   /** As scheduleRetry(...), with the event separator used if the retry is dead-lettered at shutdown. */
+   /**
+    * Runs a retry after delayMs on this Db's retry thread. Returns false when the Db is shutting
+    * down; the caller should then treat the records as lost. eventSeparator is used if shutdown
+    * dead-letters the retry.
+    */
    public boolean scheduleRetry(String streamName, List<Record> records, Runnable retry, long delayMs, Byte eventSeparator)
    {
       if (shuttingDown)
@@ -270,18 +254,11 @@ public class FirehoseDb extends Db
 
    /**
     * Records that won't reach Firehose: sends them to the dead-letter queue in batches of up to
-    * 10 messages, splitting any record over deadLetterMaxMessageBytes at line boundaries. Logs
+    * 10 messages, splitting any record over deadLetterMaxMessageBytes after an eventSeparator. Logs
     * them as lost when there is no queue or a send fails. Never throws.
-    */
-   public CompletableFuture<Void> deadLetter(String streamName, List<Record> records, String reason, String detail)
-   {
-      return deadLetter(streamName, records, reason, detail, NEWLINE);
-   }
-
-   /**
-    * As deadLetter(...), for records whose events are separated by eventSeparator. Pass null when
-    * events aren't one per separator-terminated line (e.g. pretty-printed JSON): records are then
-    * never split, and counts are records.
+    * <p>
+    * Pass a null eventSeparator when events aren't one per separator-terminated line (e.g.
+    * pretty-printed JSON): records are then never split, and counts are records.
     */
    public CompletableFuture<Void> deadLetter(String streamName, List<Record> records, String reason, String detail, Byte eventSeparator)
    {
@@ -381,12 +358,6 @@ public class FirehoseDb extends Db
       }
    }
 
-   /** Splits newline-delimited bytes into chunks of whole lines, each at most deadLetterMaxMessageBytes. */
-   List<byte[]> splitAtLines(byte[] bytes, String streamName, String reason)
-   {
-      return splitAtLines(bytes, streamName, reason, NEWLINE);
-   }
-
    /** Splits bytes into chunks of whole events (each ending in eventSeparator), each at most deadLetterMaxMessageBytes. */
    List<byte[]> splitAtLines(byte[] bytes, String streamName, String reason, byte eventSeparator)
    {
@@ -416,12 +387,6 @@ public class FirehoseDb extends Db
       if (chunkStart < bytes.length)
          chunks.add(java.util.Arrays.copyOfRange(bytes, chunkStart, bytes.length));
       return chunks;
-   }
-
-   /** Events in newline-delimited bytes: one per line, counting a last line without a newline. */
-   static int eventCount(byte[] bytes)
-   {
-      return eventCount(bytes, NEWLINE);
    }
 
    /** Events in bytes separated by eventSeparator; with no known separator, the bytes count as one record. */

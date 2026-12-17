@@ -1,10 +1,8 @@
 package io.rcktapp.api.service;
 
-import io.forty11.j.J;
+import io.forty11.j.utils.AutoWire;
 import io.rcktapp.api.handler.firehose.FirehoseDb;
 import org.junit.jupiter.api.Test;
-
-import java.lang.reflect.Field;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
@@ -14,11 +12,9 @@ class ConfiguratorIncluderTest
     @Test
     void firehoseDbFieldsCanBeReadByTheConfigLoader()
     {
-        Configurator.ApiIncluder includer = new Configurator.ApiIncluder();
-        for (Object f : J.getFields(FirehoseDb.class))
-        {
-            Field field = (Field) f;
-            assertDoesNotThrow(() -> includer.include(field), field.getName());
-        }
+        FirehoseDb db = new FirehoseDb();
+        db.setName("firehoseDb");
+
+        assertDoesNotThrow(() -> AutoWire.encode(new Configurator.ApiNamer(), new Configurator.ApiIncluder(), db));
     }
 }

@@ -225,30 +225,24 @@ public class FirehosePostHandler implements Handler
         for (Record record : records)
         {
             int size = record.data().asByteArrayUnsafe().length;
-            if (size > FIREHOSE_RECORD_MAX_BYTES)
+            // Firehose rejects the whole call for an oversized record, so it goes alone, after the records before it
+            boolean oversized = size > FIREHOSE_RECORD_MAX_BYTES;
+            if (!batch.isEmpty() && (oversized || batch.size() >= batchMax || batchBytes + size > BATCH_MAX_BYTES))
             {
-                // Firehose rejects the whole call for this record, so send it alone and keep the other records safe.
-                // Send what's already waiting first, to keep request order.
-                if (!batch.isEmpty())
-                {
-                    sendOrDeadLetter(db, firehose, streamName, batch);
-                    batch = new ArrayList<>();
-                    batchBytes = 0;
-                }
-                sendOrDeadLetter(db, firehose, streamName, List.of(record));
-                continue;
-            }
-            if (!batch.isEmpty() && (batch.size() >= batchMax || batchBytes + size > BATCH_MAX_BYTES))
-            {
-                sendOrDeadLetter(db, firehose, streamName, batch);
+                sendOrDeadLetter(db, firehose, streamName, batch, 0);
                 batch = new ArrayList<>();
                 batchBytes = 0;
+            }
+            if (oversized)
+            {
+                sendOrDeadLetter(db, firehose, streamName, List.of(record), 0);
+                continue;
             }
             batch.add(record);
             batchBytes += size;
         }
         if (!batch.isEmpty())
-            sendOrDeadLetter(db, firehose, streamName, batch);
+            sendOrDeadLetter(db, firehose, streamName, batch, 0);
     }
 
     /**
@@ -256,15 +250,15 @@ public class FirehosePostHandler implements Handler
      * dead-letters that batch instead of failing the request. Earlier batches may already be on
      * their way, so a 500 would make the player resend them and duplicate rows.
      */
-    void sendOrDeadLetter(FirehoseDb db, FirehoseAsyncClient firehose, String streamName, List<Record> batch)
+    void sendOrDeadLetter(FirehoseDb db, FirehoseAsyncClient firehose, String streamName, List<Record> batch, int attempt)
     {
         try
         {
-            send(db, firehose, streamName, batch, 0);
+            send(db, firehose, streamName, batch, attempt);
         }
         catch (Exception e)
         {
-            db.deadLetter(streamName, batch, "send-failed", e.toString(), eventSeparator());
+            db.deadLetter(streamName, batch, attempt == 0 ? "send-failed" : "retry-failed", e.toString(), eventSeparator());
         }
     }
 
@@ -283,7 +277,6 @@ public class FirehosePostHandler implements Handler
                     {
                         if (error != null)
                         {
-                            unhandled = null;
                             db.deadLetter(streamName, records, "put-failed", error.toString(), eventSeparator());
                             return;
                         }
@@ -321,33 +314,20 @@ public class FirehosePostHandler implements Handler
 
                         if (attempt >= maxRetries)
                         {
-                            unhandled = null;
                             db.deadLetter(streamName, failed, "retries-exhausted", "rejected after " + attempt + " retries. Last error " + lastError, eventSeparator());
                             return;
                         }
 
                         long delay = retryDelayMs(attempt);
                         log.warn("Firehose rejected {} of {} records to '{}', retry {} of {} in {} ms. Last error {}", failed.size(), records.size(), streamName, attempt + 1, maxRetries, delay, lastError);
-                        boolean scheduled = db.scheduleRetry(streamName, failed, () -> {
-                            try
-                            {
-                                send(db, firehose, streamName, failed, attempt + 1);
-                            }
-                            catch (Exception e)
-                            {
-                                // e.g. the client was closed: putRecordBatch throws before returning a future
-                                db.deadLetter(streamName, failed, "retry-failed", e.toString(), eventSeparator());
-                            }
-                        }, delay, eventSeparator());
+                        boolean scheduled = db.scheduleRetry(streamName, failed, () -> sendOrDeadLetter(db, firehose, streamName, failed, attempt + 1), delay, eventSeparator());
                         if (!scheduled)
                             db.deadLetter(streamName, failed, "shutdown", "retry not scheduled during shutdown", eventSeparator());
-                        unhandled = null;
                     }
                     catch (Exception e)
                     {
                         log.error("Error handling Firehose response for '{}'", streamName, e);
-                        if (unhandled != null)
-                            db.deadLetter(streamName, unhandled, "handler-error", e.toString(), eventSeparator());
+                        db.deadLetter(streamName, unhandled, "handler-error", e.toString(), eventSeparator());
                     }
                 }));
     }
@@ -377,7 +357,7 @@ public class FirehosePostHandler implements Handler
 
     private static Record toRecord(byte[] bytes)
     {
-        return Record.builder().data(SdkBytes.fromByteArray(bytes)).build();
+        return Record.builder().data(SdkBytes.fromByteArrayUnsafe(bytes)).build();
     }
 
     // TODO Remove this with upgrade to Snooze 4. Method provided by Tim Collins as a temporary workaround. - Lukas Bradley 6 June 2019

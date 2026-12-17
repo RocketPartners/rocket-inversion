@@ -333,42 +333,17 @@ class FirehosePostHandlerTest
     @Test
     void logsLostRecordsWhenARetryCannotBeSent() throws Exception
     {
-        Logger logger = (Logger) LoggerFactory.getLogger(FirehoseDb.class);
-        CountDownLatch lost = new CountDownLatch(1);
-        AtomicReference<String> lostMessage = new AtomicReference<>();
-        AppenderBase<ILoggingEvent> appender = new AppenderBase<>()
-        {
-            @Override
-            protected void append(ILoggingEvent event)
-            {
-                if (event.getFormattedMessage().contains("lost for"))
-                {
-                    lostMessage.set(event.getFormattedMessage());
-                    lost.countDown();
-                }
-            }
-        };
-        appender.start();
-        logger.addAppender(appender);
-        try
-        {
-            List<PutRecordBatchRequest> seen = new ArrayList<>();
-            when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenAnswer(inv -> {
-                seen.add(inv.getArgument(0));
-                if (seen.size() > 1)
-                    throw new IllegalStateException("client is closed"); // the retry fails before a future exists
-                return CompletableFuture.completedFuture(response(inv.getArgument(0), 1));
-            });
+        List<PutRecordBatchRequest> seen = new ArrayList<>();
+        when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenAnswer(inv -> {
+            seen.add(inv.getArgument(0));
+            if (seen.size() > 1)
+                throw new IllegalStateException("client is closed"); // the retry fails before a future exists
+            return CompletableFuture.completedFuture(response(inv.getArgument(0), 1));
+        });
 
-            post(events(3, 100));
+        String lost = awaitLog(FirehoseDb.class, "lost for", () -> post(events(3, 100)));
 
-            assertTrue(lost.await(2, TimeUnit.SECONDS), "expected a 'lost for' error");
-            assertTrue(lostMessage.get().contains("1 events (1 records") && lostMessage.get().contains("client is closed"), lostMessage.get());
-        }
-        finally
-        {
-            logger.detachAppender(appender);
-        }
+        assertTrue(lost.contains("1 events (1 records") && lost.contains("client is closed"), lost);
     }
 
     @Test
@@ -407,9 +382,7 @@ class FirehosePostHandlerTest
     @Test
     void sendsRecordsThatFailEveryRetryToTheDeadLetterQueue()
     {
-        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
-        db.sqsClient = sqs;
-        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
+        useDeadLetterQueue(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
         answerWith(request -> response(request, 0)); // always rejects the first record
 
         post(events(2, 100));
@@ -426,9 +399,7 @@ class FirehosePostHandlerTest
     @Test
     void sendsRecordsFromAFailedCallToTheDeadLetterQueue()
     {
-        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
-        db.sqsClient = sqs;
-        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
+        useDeadLetterQueue(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
         when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenReturn(CompletableFuture.failedFuture(new RuntimeException("ResourceNotFoundException: stream not found")));
 
         post(events(3, 100)); // limit off: 3 records
@@ -442,9 +413,7 @@ class FirehosePostHandlerTest
     @Test
     void logsLostRecordsWhenTheDeadLetterSendFails() throws Exception
     {
-        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
-        db.sqsClient = sqs;
-        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.failedFuture(new RuntimeException("AccessDenied")));
+        useDeadLetterQueue(CompletableFuture.failedFuture(new RuntimeException("AccessDenied")));
         when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenReturn(CompletableFuture.failedFuture(new RuntimeException("ResourceNotFoundException")));
 
         String lost = awaitLog(FirehoseDb.class, "lost for", () -> post(events(1, 100)));
@@ -503,9 +472,7 @@ class FirehosePostHandlerTest
     @Test
     void deadLettersABatchWhoseSendThrowsInsteadOfReturning500()
     {
-        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
-        db.sqsClient = sqs;
-        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
+        useDeadLetterQueue(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
         when(firehose.putRecordBatch(any(PutRecordBatchRequest.class))).thenThrow(new IllegalStateException("client is closed"));
 
         Response res = post(events(3, 100));
@@ -527,6 +494,13 @@ class FirehosePostHandlerTest
     }
 
     // --- helpers ---
+
+    private void useDeadLetterQueue(CompletableFuture<SendMessageBatchResponse> answer)
+    {
+        db.deadLetterQueueUrl = "https://sqs.us-east-1.amazonaws.com/000000000000/firehose-dlq";
+        db.sqsClient = sqs;
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(answer);
+    }
 
     private static String awaitLog(Class<?> source, String fragment, Runnable action) throws Exception
     {
