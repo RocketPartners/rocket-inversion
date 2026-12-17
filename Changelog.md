@@ -1,6 +1,7 @@
 ## [0.3.6.20 - 12/17/26]
 - LIFT-3651: Combine Firehose records up to an opt-in `aggregateMaxBytes` and retry rejected records without blocking the request
-- LIFT-3651: Send Firehose records that still fail to an optional SQS dead-letter queue, add jitter to retries, and shut each Api's Dbs down when the Service is destroyed
+- LIFT-3651: Send Firehose records that still fail to an optional SQS dead-letter queue, add jitter to retries, and shut each Api's Dbs down when the Service is destroyed; dead-letter messages SQS reports as failed are resent, and the default `deadLetterMaxMessageBytes` is 250,000 (safe for a 256 KiB queue)
+- LIFT-3651: Services using the Firehose handler need `-Dfile.encoding=UTF-8` (the request body and JSON library still use the JVM default charset)
 
 ## [0.3.6.19 - 05/04/26]
 - LIFT-2099: Rework wildcard relevance scoring using the Elasticsearch `rescore` API

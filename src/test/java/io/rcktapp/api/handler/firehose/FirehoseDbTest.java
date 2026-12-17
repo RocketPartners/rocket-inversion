@@ -12,6 +12,7 @@ import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.firehose.FirehoseAsyncClient;
 import software.amazon.awssdk.services.firehose.model.Record;
 import software.amazon.awssdk.services.sqs.SqsAsyncClient;
+import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
@@ -23,18 +24,21 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class FirehoseDbTest
@@ -260,6 +264,150 @@ class FirehoseDbTest
 
         verify(firehose).close();
         verify(sqs).close();
+    }
+
+    // --- the default message size ---
+
+    @Test
+    void theDefaultMessageLimitIsSafeForA256KiBQueue() throws Exception
+    {
+        FirehoseDb fresh = new FirehoseDb();
+        assertEquals(250_000, fresh.deadLetterMaxMessageBytes);
+
+        // a ~600 KB record is split into messages that all fit a 256 KiB queue
+        db.deadLetterMaxMessageBytes = fresh.deadLetterMaxMessageBytes;
+        String line = "x".repeat(99_999) + "\n";
+        db.deadLetter("circleklift-impression", List.of(record(line.repeat(6))), "put-failed", "test", NEWLINE).get(1, TimeUnit.SECONDS);
+
+        ArgumentCaptor<SendMessageBatchRequest> sent = ArgumentCaptor.forClass(SendMessageBatchRequest.class);
+        verify(sqs, atLeastOnce()).sendMessageBatch(sent.capture());
+        for (SendMessageBatchRequest request : sent.getAllValues())
+            for (SendMessageBatchRequestEntry entry : request.entries())
+                assertTrue(entry.messageBody().getBytes(StandardCharsets.UTF_8).length <= 250_000);
+    }
+
+    // --- entries SQS reports as failed ---
+
+    @Test
+    void resendsOnlyTheEntriesSqsFailedAndThatWereNotTheSendersFault() throws Exception
+    {
+        db.deadLetterRetryBaseDelayMs = 0;
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class)))//
+              .thenReturn(CompletableFuture.completedFuture(response(failed("1", false), failed("2", true))))//
+              .thenReturn(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
+
+        db.deadLetter("circleklift-impression", List.of(record("{\"id\":\"a\"}\n"), record("{\"id\":\"b\"}\n"), record("{\"id\":\"c\"}\n")), "put-failed", "test", NEWLINE).get(2, TimeUnit.SECONDS);
+
+        ArgumentCaptor<SendMessageBatchRequest> sent = ArgumentCaptor.forClass(SendMessageBatchRequest.class);
+        verify(sqs, times(2)).sendMessageBatch(sent.capture());
+        assertEquals(3, sent.getAllValues().get(0).entries().size());
+        assertEquals(1, sent.getAllValues().get(1).entries().size());
+        assertEquals("1", sent.getAllValues().get(1).entries().get(0).id());
+        assertTrue(sent.getAllValues().get(1).entries().get(0).messageBody().contains("\"b\""));
+    }
+
+    @Test
+    void doesNotResendAnEntryThatFailedBecauseOfTheSender() throws Exception
+    {
+        db.deadLetterRetryBaseDelayMs = 0;
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.completedFuture(response(failed("0", true))));
+
+        db.deadLetter("circleklift-impression", records("a"), "put-failed", "test", NEWLINE).get(2, TimeUnit.SECONDS);
+
+        verify(sqs, times(1)).sendMessageBatch(any(SendMessageBatchRequest.class));
+    }
+
+    @Test
+    void givesUpAfterTheConfiguredNumberOfResends() throws Exception
+    {
+        db.deadLetterRetryBaseDelayMs = 0;
+        db.deadLetterMaxRetries = 2;
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class))).thenReturn(CompletableFuture.completedFuture(response(failed("0", false))));
+
+        db.deadLetter("circleklift-impression", records("a"), "put-failed", "test", NEWLINE).get(2, TimeUnit.SECONDS);
+
+        verify(sqs, times(3)).sendMessageBatch(any(SendMessageBatchRequest.class)); // the first send and two resends
+    }
+
+    @Test
+    void resendDelayIsRandomAndCapped()
+    {
+        db.deadLetterRetryBaseDelayMs = 200;
+        db.deadLetterMaxRetryDelayMs = 5000;
+        for (int attempt = 0; attempt <= 100; attempt++)
+        {
+            long ceiling = Math.min(5000, 200L << Math.min(attempt, 20));
+            for (int i = 0; i < 50; i++)
+            {
+                long delay = db.deadLetterRetryDelayMs(attempt);
+                assertTrue(delay >= 0 && delay <= ceiling, "attempt " + attempt + " delay " + delay);
+            }
+        }
+        db.deadLetterRetryBaseDelayMs = -5;
+        db.deadLetterMaxRetryDelayMs = -5;
+        assertEquals(0, db.deadLetterRetryDelayMs(3));
+    }
+
+    @Test
+    void shutdownWaitsForAResendBeforeClosingSqs() throws Exception
+    {
+        db.deadLetterRetryBaseDelayMs = 60_000; // would stall shutdown if it waited out the backoff
+        CompletableFuture<SendMessageBatchResponse> first = new CompletableFuture<>();
+        when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class)))//
+              .thenReturn(first)//
+              .thenReturn(CompletableFuture.completedFuture(SendMessageBatchResponse.builder().build()));
+
+        db.deadLetter("circleklift-impression", records("a"), "put-failed", "test", NEWLINE);
+        Thread stopper = new Thread(db::shutdown);
+        stopper.start();
+        Thread.sleep(100); // shutdown is now waiting for the first send
+        first.complete(response(failed("0", false)));
+        stopper.join(3000);
+
+        assertFalse(stopper.isAlive());
+        InOrder order = inOrder(sqs);
+        order.verify(sqs, times(2)).sendMessageBatch(any(SendMessageBatchRequest.class));
+        order.verify(sqs).close();
+    }
+
+    // --- an interrupt during shutdown ---
+
+    @Test
+    void anInterruptDoesNotCutTheShutdownWaitsShortAndIsRestoredAtTheEnd() throws Exception
+    {
+        CompletableFuture<Void> outstanding = db.track(new CompletableFuture<>());
+        AtomicLong completedAt = new AtomicLong();
+        AtomicLong closedAt = new AtomicLong();
+        doAnswer(invocation -> {
+            closedAt.set(System.nanoTime());
+            return null;
+        }).when(sqs).close();
+
+        AtomicBoolean flagRestored = new AtomicBoolean();
+        Thread stopper = new Thread(() -> {
+            Thread.currentThread().interrupt(); // interrupted before and during the waits
+            db.shutdown();
+            flagRestored.set(Thread.currentThread().isInterrupted());
+        });
+        stopper.start();
+        Thread.sleep(100);
+        completedAt.set(System.nanoTime());
+        outstanding.complete(null);
+        stopper.join(3000);
+
+        assertFalse(stopper.isAlive());
+        assertTrue(closedAt.get() > completedAt.get(), "SQS must not be closed while a call is still outstanding");
+        assertTrue(flagRestored.get(), "the interrupt flag is restored once, at the end");
+    }
+
+    private static BatchResultErrorEntry failed(String id, boolean senderFault)
+    {
+        return BatchResultErrorEntry.builder().id(id).code("InternalError").message("try again").senderFault(senderFault).build();
+    }
+
+    private static SendMessageBatchResponse response(BatchResultErrorEntry... failed)
+    {
+        return SendMessageBatchResponse.builder().failed(failed).build();
     }
 
     private static List<Record> records(String id)

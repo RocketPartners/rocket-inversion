@@ -13,6 +13,7 @@ import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
 import software.amazon.awssdk.services.sqs.model.MessageAttributeValue;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -24,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 import io.forty11.j.J;
@@ -74,10 +76,20 @@ public class FirehoseDb extends Db
    /**
     * Largest message body sent to the dead-letter queue, and the most sent in one batch call. A record
     * larger than this is split at line boundaries into several messages, so no event is cut. Keep it a
-    * little under the queue's MaximumMessageSize to leave room for attributes, e.g. 250000 for a
-    * 256 KiB queue (the default, 1,040,000, suits a 1 MiB queue).
+    * little under the queue's MaximumMessageSize to leave room for attributes. The default, 250,000,
+    * is safe for a 256 KiB queue; a queue that allows 1 MiB messages can raise it up to 1,040,000.
     */
-   protected int    deadLetterMaxMessageBytes = 1_040_000;
+   protected int    deadLetterMaxMessageBytes = 250_000;
+
+   /**
+    * SendMessageBatch can answer 200 with some entries failed, and the AWS SDK only retries when the
+    * whole call fails. Entries that failed for a reason on SQS's side (not the sender's) are sent
+    * again up to deadLetterMaxRetries times, after a random delay of up to
+    * deadLetterRetryBaseDelayMs &times; 2<sup>attempt</sup> (capped at deadLetterMaxRetryDelayMs).
+    */
+   protected int    deadLetterMaxRetries         = 3;
+   protected long   deadLetterRetryBaseDelayMs   = 200;
+   protected long   deadLetterMaxRetryDelayMs    = 5000;
 
    /** SQS SendMessageBatch limits: 10 messages, 1 MiB in total; leave room for the attributes. */
    static final int SQS_BATCH_MAX_ENTRIES = 10;
@@ -332,30 +344,67 @@ public class FirehoseDb extends Db
 
    private CompletableFuture<?> sendBatch(SqsAsyncClient sqs, String streamName, String reason, List<SendMessageBatchRequestEntry> entries, Byte eventSeparator)
    {
-      SendMessageBatchRequest request = SendMessageBatchRequest.builder().queueUrl(deadLetterQueueUrl).entries(entries).build();
+      // one tracked future covers the first call and every resend, so shutdown() waits for all of them
+      return track(sendBatch(sqs, streamName, reason, entries, eventSeparator, 0));
+   }
+
+   private CompletableFuture<Void> sendBatch(SqsAsyncClient sqs, String streamName, String reason, List<SendMessageBatchRequestEntry> entries, Byte eventSeparator, int attempt)
+   {
+      CompletableFuture<SendMessageBatchResponse> call;
       try
       {
-         return track(sqs.sendMessageBatch(request).whenComplete((response, error) -> {
-            if (error != null)
-            {
-               log.error("Firehose: {} events ({} messages) lost for '{}' ({}): dead-letter send failed: {}", eventCount(entries, eventSeparator), entries.size(), streamName, reason, error.toString());
-               return;
-            }
-            for (BatchResultErrorEntry failed : response.failed())
-            {
-               List<SendMessageBatchRequestEntry> lost = new ArrayList<>();
-               for (SendMessageBatchRequestEntry entry : entries)
-                  if (entry.id().equals(failed.id()))
-                     lost.add(entry);
-               log.error("Firehose: {} events (1 messages) lost for '{}' ({}): dead-letter send failed: {} {}", eventCount(lost, eventSeparator), streamName, reason, failed.code(), failed.message());
-            }
-         }));
+         call = sqs.sendMessageBatch(SendMessageBatchRequest.builder().queueUrl(deadLetterQueueUrl).entries(entries).build());
       }
       catch (Exception e)
       {
          log.error("Firehose: {} events ({} messages) lost for '{}' ({}): dead-letter send failed: {}", eventCount(entries, eventSeparator), entries.size(), streamName, reason, e.toString());
          return CompletableFuture.completedFuture(null);
       }
+
+      return call.handle((response, error) -> {
+         if (error != null)
+         {
+            // the whole call failed: the AWS SDK has already retried it
+            log.error("Firehose: {} events ({} messages) lost for '{}' ({}): dead-letter send failed: {}", eventCount(entries, eventSeparator), entries.size(), streamName, reason, error.toString());
+            return CompletableFuture.<Void> completedFuture(null);
+         }
+
+         List<SendMessageBatchRequestEntry> again = new ArrayList<>();
+         for (BatchResultErrorEntry failed : response.failed())
+         {
+            List<SendMessageBatchRequestEntry> failedEntries = new ArrayList<>();
+            for (SendMessageBatchRequestEntry entry : entries)
+               if (entry.id().equals(failed.id()))
+                  failedEntries.add(entry);
+
+            // a sender fault (bad request) can't succeed on a resend
+            if (Boolean.TRUE.equals(failed.senderFault()) || attempt >= deadLetterMaxRetries)
+               log.error("Firehose: {} events (1 messages) lost for '{}' ({}): dead-letter send failed: {} {}", eventCount(failedEntries, eventSeparator), streamName, reason, failed.code(), failed.message());
+            else
+               again.addAll(failedEntries);
+         }
+
+         if (again.isEmpty())
+            return CompletableFuture.<Void> completedFuture(null);
+
+         // no retry scheduler here: it is already stopped when shutdown dead-letters its pending retries,
+         // and a delayed executor needs no shutdown. While shutting down, resend at once instead of waiting.
+         long delay = shuttingDown ? 0 : deadLetterRetryDelayMs(attempt);
+         log.warn("Firehose: resending {} dead-letter messages for '{}' ({}) in {} ms (attempt {})", again.size(), streamName, reason, delay, attempt + 1);
+         return CompletableFuture.supplyAsync(() -> (Void) null, CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS))//
+               .thenCompose(ignored -> sendBatch(sqs, streamName, reason, again, eventSeparator, attempt + 1));
+      }).thenCompose(next -> next);
+   }
+
+   /** Full jitter: a random delay between 0 and min(deadLetterMaxRetryDelayMs, deadLetterRetryBaseDelayMs * 2^attempt). */
+   long deadLetterRetryDelayMs(int attempt)
+   {
+      // clamp bad settings instead of throwing: negative values become 0, and shifts can't overflow
+      long cap = Math.min(Math.max(deadLetterMaxRetryDelayMs, 0), Long.MAX_VALUE - 1);
+      long base = Math.max(deadLetterRetryBaseDelayMs, 0);
+      int shift = Math.min(Math.max(attempt, 0), 20);
+      long ceiling = base > (cap >> shift) ? cap : Math.min(cap, base << shift);
+      return ThreadLocalRandom.current().nextLong(ceiling + 1);
    }
 
    /** Splits bytes into chunks of whole events (each ending in eventSeparator), each at most deadLetterMaxMessageBytes. */
@@ -425,6 +474,24 @@ public class FirehoseDb extends Db
    @Override
    public void shutdown()
    {
+      // An interrupt must not cut the later waits short (SQS would close under sends still running),
+      // so remember it, finish the waits (each is bounded by retryShutdownWaitMs) and restore it at the end.
+      boolean interrupted = false;
+      try
+      {
+         interrupted = shutdownClients();
+      }
+      finally
+      {
+         if (interrupted)
+            Thread.currentThread().interrupt();
+      }
+   }
+
+   /** Does the work of shutdown(); returns true if the thread was interrupted along the way. */
+   private boolean shutdownClients()
+   {
+      boolean interrupted = false;
       ScheduledExecutorService scheduler;
       synchronized (this)
       {
@@ -443,11 +510,11 @@ public class FirehoseDb extends Db
          catch (InterruptedException e)
          {
             scheduler.shutdownNow();
-            Thread.currentThread().interrupt();
+            interrupted = true;
          }
       }
 
-      awaitInFlight();
+      interrupted |= awaitInFlight();
 
       for (PendingRetry pending : new ArrayList<>(pendingRetries))
       {
@@ -456,17 +523,20 @@ public class FirehoseDb extends Db
       }
 
       closeQuietly(firehoseClient);
-      awaitInFlight();
+      interrupted |= awaitInFlight();
 
       synchronized (this)
       {
          sqsClosed = true;
       }
       closeQuietly(sqsClient);
+      return interrupted;
    }
 
-   private void awaitInFlight()
+   /** Waits (at most retryShutdownWaitMs) for outstanding calls; returns true if the thread was interrupted meanwhile. */
+   private boolean awaitInFlight()
    {
+      boolean interrupted = false;
       long deadline = System.currentTimeMillis() + retryShutdownWaitMs;
       while (!inFlight.isEmpty())
       {
@@ -474,7 +544,7 @@ public class FirehoseDb extends Db
          if (left <= 0)
          {
             log.warn("Firehose: {} calls still outstanding at shutdown", inFlight.size());
-            return;
+            break;
          }
          try
          {
@@ -482,14 +552,15 @@ public class FirehoseDb extends Db
          }
          catch (InterruptedException e)
          {
-            Thread.currentThread().interrupt();
-            return;
+            // get() cleared the flag; remember it and keep waiting until the deadline
+            interrupted = true;
          }
          catch (Exception e)
          {
             // a failed call is still finished; loop to pick up anything started meanwhile
          }
       }
+      return interrupted;
    }
 
    private void closeQuietly(AutoCloseable client)

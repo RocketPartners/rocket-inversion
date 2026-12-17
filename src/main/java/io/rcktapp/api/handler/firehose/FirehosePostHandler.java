@@ -66,6 +66,10 @@ import java.util.concurrent.ThreadLocalRandom;
  * or are logged as lost when there is none. Retries run on the FirehoseDb's retry thread,
  * which <code>FirehoseDb.shutdown()</code> stops.
  * <p>
+ * Records are encoded as UTF-8, but the request body (<code>Servlet.readBody</code>) and the JSON
+ * library's <code>JSObject.toString</code> use the JVM's default charset. Services using this handler
+ * need <code>-Dfile.encoding=UTF-8</code>, or accented text is garbled before it gets here.
+ * <p>
  * The underlying Firehose stream is mapped to the collection name through
  * the FirehoseDb.includeStreams property.
  *
