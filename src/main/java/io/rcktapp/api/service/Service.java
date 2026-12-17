@@ -80,6 +80,19 @@ public class Service
    public void destroy()
    {
       destroyed = true;
+
+      // let each Api's Dbs release threads, pools and clients when the container stops
+      for (Api api : new ArrayList<>(apis))
+      {
+         try
+         {
+            api.shutdown();
+         }
+         catch (Exception e)
+         {
+            e.printStackTrace();
+         }
+      }
    }
 
    public synchronized void init()

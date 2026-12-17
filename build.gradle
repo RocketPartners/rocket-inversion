@@ -14,7 +14,7 @@ project.docsDirName='../docs/0.3.x/'
 
 configurations.all { resolutionStrategy.cacheChangingModulesFor 0, 'seconds' }
 
-version = '0.3.6.19'
+version = '0.3.6.20'
 group = 'com.github.RocketPartners'
 sourceCompatibility = JavaVersion.VERSION_17
 
@@ -87,6 +87,7 @@ dependencies {
    api "software.amazon.awssdk:s3:$awsSdkV2Version"
    api "software.amazon.awssdk:dynamodb:$awsSdkV2Version"
    api "software.amazon.awssdk:firehose:$awsSdkV2Version"
+   api "software.amazon.awssdk:sqs:$awsSdkV2Version"
    api "software.amazon.awssdk:rds:$awsSdkV2Version"
 
    // Beware of changing the redshift driver version. Newer versions of this driver are not thread-safe

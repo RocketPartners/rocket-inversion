@@ -75,9 +75,17 @@ public class Api extends Dto
 
    public void shutdown()
    {
+      // one Db failing to shut down must not stop the others (e.g. FirehoseDb draining its retries)
       for (Db db : dbs)
       {
-         db.shutdown();
+         try
+         {
+            db.shutdown();
+         }
+         catch (Exception e)
+         {
+            e.printStackTrace();
+         }
       }
    }
 
