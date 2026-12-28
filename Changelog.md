@@ -1,5 +1,8 @@
 ## Unreleased
 
+## [0.3.28 - 12/16/26]
+- LIFT-3904: Remove unused bcprov-jdk15on (also excluded from java-jwt) and commons-httpclient, upgrade c3p0 and mchange-commons-java, force commons-beanutils 1.11.0 to clear Orca CVEs
+
 ## [0.3.27 - 04/27/26]
 - LIFT-2453: Restore async (fire-and-forget) Firehose client to fix Tomcat thread blocking causing player disconnections
 
